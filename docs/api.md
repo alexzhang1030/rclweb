@@ -50,6 +50,7 @@ loop already runs subscription and service callbacks.
 ```ts
 await createContext(): Promise<RclwebContext>
 await createContext(options: InitOptions): Promise<RclwebContext>
+await createContext(options: MessagePortContextOptions): Promise<RclwebContext>
 await createContext(url: string, options?: InitOptions): Promise<RclwebContext>
 ```
 
@@ -60,6 +61,13 @@ used by `init()` and `new Node(name)`. An `RclwebContext` exposes
 when that context finishes shutting down. Repeated `shutdown()` calls
 share one close operation and only affect that context. Destroy nodes
 before shutting down to clear any node-owned timers.
+
+For an application-owned connection, `MessagePortContextOptions` supplies
+`{ port: MessagePort, wasmBytes: ArrayBuffer }`. The context uses the
+given port and Wasm on the calling thread, never fetches a URL, and does
+not start a Worker. The peer must implement R2WP. This mode does not
+provide automatic reconnect; use a fresh port for another context. See
+[the MessagePort example](./typescript.md#connect-over-an-application-owned-messageport).
 
 ## InitOptions
 

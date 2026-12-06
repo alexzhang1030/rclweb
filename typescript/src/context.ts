@@ -6,12 +6,18 @@
  * this module.
  */
 
-import { connect, type RclwebClient } from "./client.ts";
+import { connect, connectMessagePort, type RclwebClient } from "./client.ts";
 import { DEFAULT_HTTP_PORT } from "./local-dev-tls.ts";
 import { Node } from "./node.ts";
 import type { ConnectOptions } from "./types.ts";
 
 export type InitOptions = ConnectOptions;
+
+/** A dedicated MessagePort connected to an application-owned R2WP peer. */
+export interface MessagePortContextOptions {
+  port: MessagePort;
+  wasmBytes: ArrayBuffer;
+}
 
 /** Local WebSocket default. Same bind as host `rclwebd`. */
 export const DEFAULT_INIT_URL = `ws://127.0.0.1:${DEFAULT_HTTP_PORT}/ws`;
@@ -50,17 +56,24 @@ export function resolveInitArgs(
 
 export async function createContext(): Promise<RclwebContext>;
 export async function createContext(options: InitOptions): Promise<RclwebContext>;
+export async function createContext(options: MessagePortContextOptions): Promise<RclwebContext>;
 export async function createContext(url: string, options?: InitOptions): Promise<RclwebContext>;
 export async function createContext(
-  urlOrOptions?: string | InitOptions,
+  urlOrOptions?: string | InitOptions | MessagePortContextOptions,
   options: InitOptions = {},
 ): Promise<RclwebContext> {
+  if (typeof urlOrOptions === "object" && urlOrOptions !== null && "port" in urlOrOptions) {
+    return ownClient(await connectMessagePort(urlOrOptions.port, urlOrOptions.wasmBytes));
+  }
   const resolved = resolveInitArgs(urlOrOptions, options);
   return openContext(resolved.url, resolved.options);
 }
 
 async function openContext(url: string, options: InitOptions): Promise<RclwebContext> {
-  const client = await connect(url, options);
+  return ownClient(await connect(url, options));
+}
+
+function ownClient(client: RclwebClient): RclwebContext {
   let resolveShutdown = (): void => {};
   const shutdownPromise = new Promise<void>((resolve) => {
     resolveShutdown = resolve;

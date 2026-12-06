@@ -608,8 +608,11 @@ class InlineClient implements RclwebClient {
     return client;
   }
 
-  /** Scripted-peer path: no live WebSocket. */
-  static async createOffline(wasmBytes: ArrayBuffer): Promise<InlineClient> {
+  /** Shared socket-free host for in-process peers and scripted tests. */
+  static async createOffline(
+    wasmBytes: ArrayBuffer,
+    onTransportError: (message: string) => void = () => {},
+  ): Promise<InlineClient> {
     let client!: InlineClient;
     const host = await IoHost.create(wasmBytes, {
       onEvent(event) {
@@ -618,11 +621,47 @@ class InlineClient implements RclwebClient {
       onSample(event) {
         client.#deliverSample(event);
       },
-      onTransportError() {},
+      onTransportError(message) {
+        client.#rejectInflight(message);
+        onTransportError(message);
+      },
       onClosed() {},
     });
     client = new InlineClient(host, {}, null);
     return client;
+  }
+
+  static async createForMessagePort(
+    port: MessagePort,
+    wasmBytes: ArrayBuffer,
+  ): Promise<InlineClient> {
+    let rejectReady: ((error: Error) => void) | undefined;
+    let client: InlineClient;
+    try {
+      client = await InlineClient.createOffline(wasmBytes, (message) => {
+        rejectReady?.(new Error(message));
+      });
+    } catch (error) {
+      port.close();
+      throw error;
+    }
+    const failure = new Promise<never>((_, reject) => {
+      rejectReady = reject;
+    });
+    const timeout = setTimeout(() => {
+      rejectReady?.(new Error("timed out waiting for R2WP SessionReady on MessagePort"));
+    }, 10_000);
+    try {
+      client.#host.connectMessagePort(port);
+      await Promise.race([client.#waitSessionReady(), failure]);
+      return client;
+    } catch (error) {
+      await client.close();
+      throw error;
+    } finally {
+      rejectReady = undefined;
+      clearTimeout(timeout);
+    }
   }
 
   get host(): IoHost {
@@ -2298,6 +2337,20 @@ export async function connect(
     return InlineClient.create(resolved.url, bytes, resolvedOptions);
   }
   return WorkerClient.create(resolved.url, wasmUrl, resolvedOptions);
+}
+
+const claimedMessagePorts = new WeakSet<MessagePort>();
+
+/** Open an inline R2WP session without resolving URLs or opening a socket. */
+export async function connectMessagePort(
+  port: MessagePort,
+  wasmBytes: ArrayBuffer,
+): Promise<RclwebClient> {
+  if (claimedMessagePorts.has(port)) {
+    throw new Error("this R2WP MessagePort already belongs to a context");
+  }
+  claimedMessagePorts.add(port);
+  return InlineClient.createForMessagePort(port, wasmBytes);
 }
 
 /** @internal Test helper: offline inline client for scripted peer bytes. */
