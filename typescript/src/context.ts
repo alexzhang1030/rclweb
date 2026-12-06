@@ -8,6 +8,7 @@
 
 import { connect, type RclwebClient } from "./client.ts";
 import { DEFAULT_HTTP_PORT } from "./local-dev-tls.ts";
+import { Node } from "./node.ts";
 import type { ConnectOptions } from "./types.ts";
 
 export type InitOptions = ConnectOptions;
@@ -15,13 +16,17 @@ export type InitOptions = ConnectOptions;
 /** Local WebSocket default. Same bind as host `rclwebd`. */
 export const DEFAULT_INIT_URL = `ws://127.0.0.1:${DEFAULT_HTTP_PORT}/ws`;
 
-type Context = {
-  client: RclwebClient;
-  shutdownPromise: Promise<void>;
-  resolveShutdown: () => void;
-};
+/** A single independently managed connection to a gateway. */
+export interface RclwebContext {
+  createNode(name: string, namespace?: string): Node;
+  ok(): boolean;
+  spin(): Promise<void>;
+  shutdown(): Promise<void>;
+}
 
-let context: Context | null = null;
+const clients = new WeakMap<RclwebContext, RclwebClient>();
+let defaultContext: RclwebContext | null = null;
+let initializing = false;
 
 function isInitOptions(
   value: string | InitOptions | undefined,
@@ -43,6 +48,46 @@ export function resolveInitArgs(
   return { url: urlOrOptions, options };
 }
 
+export async function createContext(): Promise<RclwebContext>;
+export async function createContext(options: InitOptions): Promise<RclwebContext>;
+export async function createContext(url: string, options?: InitOptions): Promise<RclwebContext>;
+export async function createContext(
+  urlOrOptions?: string | InitOptions,
+  options: InitOptions = {},
+): Promise<RclwebContext> {
+  const resolved = resolveInitArgs(urlOrOptions, options);
+  return openContext(resolved.url, resolved.options);
+}
+
+async function openContext(url: string, options: InitOptions): Promise<RclwebContext> {
+  const client = await connect(url, options);
+  let resolveShutdown = (): void => {};
+  const shutdownPromise = new Promise<void>((resolve) => {
+    resolveShutdown = resolve;
+  });
+  let closing: Promise<void> | undefined;
+  const context: RclwebContext = {
+    createNode(name, namespace) {
+      return new Node(name, namespace, context);
+    },
+    ok() {
+      return clients.has(context);
+    },
+    spin() {
+      return shutdownPromise;
+    },
+    shutdown() {
+      if (!closing) {
+        clients.delete(context);
+        closing = Promise.resolve().then(() => client.close()).finally(resolveShutdown);
+      }
+      return closing;
+    },
+  };
+  clients.set(context, client);
+  return context;
+}
+
 export async function init(): Promise<void>;
 export async function init(options: InitOptions): Promise<void>;
 export async function init(url: string, options?: InitOptions): Promise<void>;
@@ -50,28 +95,27 @@ export async function init(
   urlOrOptions?: string | InitOptions,
   options: InitOptions = {},
 ): Promise<void> {
-  if (context) {
+  if (defaultContext || initializing) {
     throw new Error("rclweb.init() already called; call shutdown() first");
   }
-  const resolved = resolveInitArgs(urlOrOptions, options);
-  const client = await connect(resolved.url, resolved.options);
-  let resolveShutdown = (): void => {};
-  const shutdownPromise = new Promise<void>((resolve) => {
-    resolveShutdown = resolve;
-  });
-  context = { client, shutdownPromise, resolveShutdown };
+  initializing = true;
+  try {
+    const resolved = resolveInitArgs(urlOrOptions, options);
+    defaultContext = await openContext(resolved.url, resolved.options);
+  } finally {
+    initializing = false;
+  }
 }
 
 export function ok(): boolean {
-  return context !== null;
+  return defaultContext?.ok() ?? false;
 }
 
 export async function shutdown(): Promise<void> {
-  const current = context;
+  const current = defaultContext;
   if (!current) return;
-  context = null;
-  await current.client.close();
-  current.resolveShutdown();
+  defaultContext = null;
+  await current.shutdown();
 }
 
 /**
@@ -79,15 +123,21 @@ export async function shutdown(): Promise<void> {
  * this matches `rclcpp::spin` as the "run until we stop" call.
  */
 export async function spin(_node?: unknown): Promise<void> {
-  if (!context) {
+  if (!defaultContext) {
     throw new Error("rclweb.spin() requires init()");
   }
-  await context.shutdownPromise;
+  await defaultContext.spin();
 }
 
-export function requireClient(): RclwebClient {
-  if (!context) {
+/** @internal Resolve the connection for Node; never expose it publicly. */
+export function requireClient(context?: RclwebContext): RclwebClient {
+  const resolved = context ?? defaultContext;
+  if (!resolved) {
     throw new Error("Node requires rclweb.init() first");
   }
-  return context.client;
+  const client = clients.get(resolved);
+  if (!client) {
+    throw new Error("Node requires an active rclweb context");
+  }
+  return client;
 }

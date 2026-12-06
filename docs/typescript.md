@@ -66,6 +66,32 @@ local-dev WebTransport hashes. Applications leave it unset. See
 your topics, services, and actions. In-flight `sendRequest` / `sendGoal`
 promises reject with `"session reconnected"`.
 
+## Connect to two gateways
+
+Use `createContext` when one application needs independent connections.
+This API is on the development branch; the v0.0.6 npm release uses `init`.
+
+```ts
+import { createContext, std_msgs } from "rcl-web";
+
+const local = await createContext("ws://127.0.0.1:8794/ws");
+const lab = await createContext("wss://lab.example/ws");
+
+const monitor = lab.createNode("monitor");
+monitor.createSubscription(std_msgs.msg.String, "/status", 10, (msg) => {
+  console.log(msg.data);
+});
+
+// On teardown:
+monitor.destroy();
+await lab.shutdown(); // local is still available
+await local.shutdown();
+```
+
+The default `init()` / `new Node()` workflow stays independent of these
+contexts. Each has the same URL and reconnect options, but owns a
+separate connection to a gateway.
+
 ## Node
 
 ```ts

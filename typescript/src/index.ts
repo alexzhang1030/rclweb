@@ -8,12 +8,14 @@
  */
 
 export {
+  createContext,
   DEFAULT_INIT_URL,
   init,
   ok,
   shutdown,
   spin,
   type InitOptions,
+  type RclwebContext,
 } from "./context.ts";
 export {
   Node,

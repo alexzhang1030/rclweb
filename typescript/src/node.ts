@@ -17,7 +17,7 @@ import type {
   RclwebClient,
   Subscription as SessionSubscription,
 } from "./client.ts";
-import { requireClient } from "./context.ts";
+import { requireClient, type RclwebContext } from "./context.ts";
 import {
   EchoNested,
   EchoNested_Request,
@@ -270,10 +270,10 @@ export class Node {
   #actionServers: ActionServer[] = [];
   #timers: WallTimer[] = [];
 
-  constructor(name: string, namespace = "") {
+  constructor(name: string, namespace = "", context?: RclwebContext) {
     this.name = name;
     this.namespace = namespace;
-    this.#client = requireClient();
+    this.#client = requireClient(context);
     this.#graph = this.#client.session.graph();
     this.#client.session.onGraph((view) => {
       this.#graph = view;
