@@ -42,9 +42,19 @@
         state.dataset.state = kind;
         state.textContent = message;
       };
-      const startedAt = performance.now();
+      let subscribedAt;
+      const reportError = (message) => {
+        clearInterval(timer);
+        show("error", String(message));
+      };
+      addEventListener("error", (event) => {
+        reportError(event.message || "The SDK or its worker could not load");
+      });
+      addEventListener("unhandledrejection", (event) => {
+        reportError(event.reason?.message ?? event.reason);
+      });
       const timer = setInterval(() => {
-        if (performance.now() - (lastAt ?? startedAt) > 5000) {
+        if (subscribedAt !== undefined && performance.now() - (lastAt ?? subscribedAt) > 5000) {
           show("stale", lastAt === undefined
             ? "No status received yet. Check the Jazzy talker and gateway."
             : "No recent samples");
@@ -67,10 +77,10 @@
           last.textContent = new Date().toLocaleTimeString();
           show("receiving", "Receiving");
         });
-        show("waiting", "Waiting for the first status sample");
+        subscribedAt = performance.now();
+        show("waiting", "Session ready; waiting for the first status sample");
       } catch (error) {
-        clearInterval(timer);
-        show("error", error instanceof Error ? error.message : String(error));
+        reportError(error instanceof Error ? error.message : error);
       }
 
       addEventListener("pagehide", () => {

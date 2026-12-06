@@ -44,7 +44,7 @@ const flags = [
   "--disable-background-networking", "--remote-debugging-port=0", "--user-data-dir=" + profile,
 ];
 if (process.env.RCLWEB_CHROME_NO_SANDBOX === "1") flags.push("--no-sandbox");
-const child = Bun.spawn([browser, ...flags, url.href], { stdout: "ignore", stderr: "pipe" });
+const child = Bun.spawn([browser, ...flags, "about:blank"], { stdout: "ignore", stderr: "pipe" });
 let socket: WebSocket | undefined;
 
 try {
@@ -76,41 +76,56 @@ try {
   });
 
   let id = 0;
+  const diagnostics: string[] = [];
+  socket.addEventListener("message", (event) => {
+    const message = JSON.parse(event.data);
+    const params = message.params;
+    if (message.method === "Runtime.exceptionThrown") {
+      const details = params?.exceptionDetails;
+      diagnostics.push(details?.exception?.description ?? details?.text ?? "browser exception");
+    } else if (message.method === "Network.responseReceived" && params?.response?.status >= 400) {
+      diagnostics.push(params.response.status + " " + params.response.url);
+    }
+  });
+  function cdp(method: string, params: object = {}): Promise<any> {
+    const requestId = ++id;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        socket!.removeEventListener("message", message);
+        reject(new Error(method + " timed out"));
+      }, budget());
+      function message(event: MessageEvent) {
+        const response = JSON.parse(event.data);
+        if (response.id !== requestId) return;
+        clearTimeout(timer);
+        socket!.removeEventListener("message", message);
+        if (response.error) reject(new Error(response.error.message));
+        else resolve(response.result);
+      }
+      socket!.addEventListener("message", message);
+      socket!.send(JSON.stringify({ id: requestId, method, params }));
+    });
+  }
+  await Promise.all([cdp("Runtime.enable"), cdp("Network.enable")]);
+  await cdp("Page.navigate", { url: url.href });
   let last: unknown;
   const state = await waitFor(async () => {
-    const requestId = ++id;
-    const evaluate = new Promise<{ phase: string; value: string; count: number } | undefined>(
-      (resolve, reject) => {
-        const timer = setTimeout(() => {
-          socket!.removeEventListener("message", message);
-          reject(new Error("DevTools Runtime.evaluate timed out"));
-        }, budget());
-        function message(event: MessageEvent) {
-          const response = JSON.parse(event.data);
-          if (response.id !== requestId) return;
-          clearTimeout(timer);
-          socket!.removeEventListener("message", message);
-          if (response.error) reject(new Error(response.error.message));
-          else resolve(response.result?.result?.value);
-        }
-        socket!.addEventListener("message", message);
-        socket!.send(JSON.stringify({
-          id: requestId, method: "Runtime.evaluate", params: {
-            returnByValue: true,
-            expression: "({ phase: document.querySelector('#state')?.dataset.state, " +
-              "value: document.querySelector('#value')?.textContent, " +
-              "count: Number(document.querySelector('#count')?.textContent) })",
-          },
-        }));
-      },
-    );
-    const sample = await evaluate;
+    const evaluation = await cdp("Runtime.evaluate", {
+      returnByValue: true,
+      expression: "({ phase: document.querySelector('#state')?.dataset.state, " +
+        "message: document.querySelector('#state')?.textContent, " +
+        "value: document.querySelector('#value')?.textContent, " +
+        "count: Number(document.querySelector('#count')?.textContent) })",
+    });
+    const sample = evaluation?.result?.value as
+      { phase: string; message: string; value: string; count: number } | undefined;
+    if (sample?.phase === "error") throw new Error(sample.message);
     last = sample;
     return sample?.phase === "receiving" && sample.value === "jazzy-monitor-ready" && sample.count >= 2
       ? sample
       : undefined;
   }, "browser did not receive at least two Jazzy status samples").catch((error) => {
-    throw new Error(error.message + "; last page state: " + JSON.stringify(last));
+    throw new Error(error.message + "; last page state: " + JSON.stringify(last) + "; browser: " + JSON.stringify(diagnostics.slice(-12)));
   });
   console.log("status-monitor: actual browser rendered " + state.count + " samples: " + state.value);
 } finally {
