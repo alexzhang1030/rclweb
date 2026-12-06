@@ -7,7 +7,8 @@ if [[ "${ROS_DISTRO:-}" != jazzy ]]; then
   exit 1
 fi
 
-export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-44}"
+# The browser SDK opens channels in domain 0.
+export ROS_DOMAIN_ID=0
 export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 

@@ -13,6 +13,9 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+// The public browser SDK opens channels in ROS domain 0.
+const SDK_DOMAIN_ID: u8 = 0;
+
 #[derive(Clone)]
 struct SdkAssets {
   dist: PathBuf,
@@ -44,11 +47,11 @@ fn sdk_file(path: &Path, mime: &'static str) -> Response {
   }
 }
 
-fn gateway_config(domain_id: u8) -> GatewayConfig {
+fn gateway_config() -> GatewayConfig {
   GatewayConfig {
     gateway_instance_id: "status-monitor".to_owned(),
     support_row: SUPPORT_ROW_J_FT,
-    domain_id,
+    domain_id: SDK_DOMAIN_ID,
     policy_revision: "status-monitor-read-only".to_owned(),
     acl_mode: AclMode::Enforce,
     acl: Some(AclPolicy {
@@ -80,8 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
   }
 
-  let domain_id = std::env::var("ROS_DOMAIN_ID").unwrap_or_else(|_| "44".to_owned()).parse()?;
-  let backend = Arc::new(RclBackend::spawn(domain_id)?);
+  let backend = Arc::new(RclBackend::spawn(SDK_DOMAIN_ID)?);
   let listener = tokio::net::TcpListener::bind(
     std::env::var("RCLWEB_STATUS_BIND").unwrap_or_else(|_| "127.0.0.1:4173".to_owned()),
   )
@@ -91,11 +93,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .route("/sdk/{*asset}", get(sdk_asset))
     .with_state(assets)
     .merge(rclwebd::session_router(
-      Arc::new(gateway_config(domain_id)),
+      Arc::new(gateway_config()),
       backend,
       Arc::new(OpsState::new()),
     ));
-  println!("status-monitor: http://{} (Jazzy, ROS domain {domain_id})", listener.local_addr()?);
+  println!("status-monitor: http://{} (Jazzy, ROS domain {SDK_DOMAIN_ID})", listener.local_addr()?);
   axum::serve(listener, app)
     .with_graceful_shutdown(async {
       let _ = tokio::signal::ctrl_c().await;
@@ -110,7 +112,8 @@ mod tests {
 
   #[test]
   fn monitor_acl_only_admits_status_subscriptions() {
-    let config = gateway_config(44);
+    let config = gateway_config();
+    assert_eq!(config.domain_id, 0);
     assert_eq!(config.acl_mode, AclMode::Enforce);
     let acl = config.acl.expect("read-only ACL");
     assert!(acl.allow("anonymous", AclOperation::Subscribe, "/status"));

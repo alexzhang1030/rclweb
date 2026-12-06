@@ -35,7 +35,7 @@ environment with Fast DDS, std_msgs, and ros2 topic:
     bun install --frozen-lockfile
     bash examples/status-monitor/run.sh
 
-The launcher restricts ROS discovery to localhost and defaults to ROS
-domain 44. To avoid a conflict with another local demo, change
-ROS_DOMAIN_ID; the launcher gives both processes the same domain. The
+The launcher restricts ROS discovery to localhost and uses ROS domain 0
+for both processes, matching the browser SDK's channel requests. Stop
+any other local publisher of /status before running the smoke. The
 browser sees the same /ws origin as the page.
