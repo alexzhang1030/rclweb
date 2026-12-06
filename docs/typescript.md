@@ -92,6 +92,38 @@ The default `init()` / `new Node()` workflow stays independent of these
 contexts. Each has the same URL and reconnect options, but owns a
 separate connection to a gateway.
 
+## Connect over an application-owned MessagePort
+
+On the development branch, the same `Node` API can also use a dedicated
+`MessagePort` instead of a WebSocket or WebTransport connection. Supply
+the SDK Wasm bytes yourself; the SDK does not fetch or open a socket in
+this mode. Use this when your application already hosts an R2WP peer,
+not as a browser-to-DDS connection.
+
+```ts
+import { createContext, std_msgs } from "rcl-web";
+
+// peerPort is already connected to the application's R2WP peer;
+// wasmBytes contains the SDK's rclweb.wasm.
+const context = await createContext({ port: peerPort, wasmBytes });
+const monitor = context.createNode("monitor");
+monitor.createSubscription(std_msgs.msg.String, "/status", 10, (msg) => {
+  console.log(msg.data);
+});
+
+// On teardown:
+monitor.destroy();
+await context.shutdown();
+```
+
+Use one full R2WP record per `ArrayBuffer` message in each direction.
+The SDK transfers its own outbound copy, not caller-owned buffers.
+Hand over a fresh, dedicated port: shutdown or failed bootstrap closes
+that endpoint. Bootstrap must reach `SessionReady` within 10 seconds
+after the port starts. There is no automatic reconnect or portable
+notification that the other endpoint closed. Existing URL contexts
+continue to use the WebSocket or WebTransport path.
+
 ## Node
 
 ```ts

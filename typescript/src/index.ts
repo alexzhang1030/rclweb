@@ -15,6 +15,7 @@ export {
   shutdown,
   spin,
   type InitOptions,
+  type MessagePortContextOptions,
   type RclwebContext,
 } from "./context.ts";
 export {

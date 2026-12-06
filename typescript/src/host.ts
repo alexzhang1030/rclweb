@@ -272,6 +272,39 @@ export class IoHost {
     }
   }
 
+  /** Use one complete R2WP record per binary MessagePort message. */
+  connectMessagePort(port: MessagePort): void {
+    if (this.#sink || this.#ws || this.#wt) {
+      throw new Error("already connected");
+    }
+    const onMessage = ({ data }: MessageEvent<unknown>) => {
+      if (!(data instanceof ArrayBuffer)) {
+        this.#callbacks.onTransportError("expected an ArrayBuffer on the R2WP MessagePort");
+        return;
+      }
+      this.#ingestWsBytes(new Uint8Array(data));
+    };
+    const onMessageError = () => {
+      this.#callbacks.onTransportError("could not receive an R2WP MessagePort message");
+    };
+    this.#sink = {
+      send: (bytes) => {
+        // The engine owns its outbound storage; transfer a fresh copy only.
+        const packet = bytes.slice().buffer;
+        port.postMessage(packet, [packet]);
+      },
+      close: () => {
+        port.removeEventListener("message", onMessage);
+        port.removeEventListener("messageerror", onMessageError);
+        port.close();
+      },
+    };
+    port.addEventListener("message", onMessage);
+    port.addEventListener("messageerror", onMessageError);
+    port.start();
+    this.startOffline();
+  }
+
   /** Feed scripted bytes (tests) as if they arrived on the WebSocket. */
   ingestBytes(bytes: Uint8Array): void {
     this.#ingestWsBytes(bytes);
