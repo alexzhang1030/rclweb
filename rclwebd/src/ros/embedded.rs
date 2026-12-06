@@ -74,7 +74,6 @@ impl EmbeddedRosRuntime {
 
   /// Build a WebSocket-only router, mountable on an existing Axum listener.
   /// This does not bind a port or mount operations routes.
-  #[must_use]
   pub fn session_router(&self) -> Router {
     let state = RouteState {
       config: Arc::clone(&self.config),
