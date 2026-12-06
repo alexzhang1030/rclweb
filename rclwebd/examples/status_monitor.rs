@@ -92,11 +92,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .route("/", get(|| async { Html(include_str!("status_monitor.html")) }))
     .route("/sdk/{*asset}", get(sdk_asset))
     .with_state(assets)
-    .merge(rclwebd::session_router(
-      Arc::new(gateway_config()),
-      backend,
-      Arc::new(OpsState::new()),
-    ));
+    .merge(rclwebd::session_router(Arc::new(gateway_config()), backend, Arc::new(OpsState::new())));
   println!("status-monitor: http://{} (Jazzy, ROS domain {SDK_DOMAIN_ID})", listener.local_addr()?);
   axum::serve(listener, app)
     .with_graceful_shutdown(async {
