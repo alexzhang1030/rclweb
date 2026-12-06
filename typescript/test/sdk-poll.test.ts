@@ -70,6 +70,7 @@ test("public runtime exports stay application-facing", async () => {
     "WallTimer",
     "WebTransportUnavailableError",
     "builtin_interfaces",
+    "createContext",
     "decodeCertificateHashValue",
     "fetchLocalDevTlsHashes",
     "httpOriginFromWebTransportUrl",
