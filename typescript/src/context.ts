@@ -17,6 +17,8 @@ export type InitOptions = ConnectOptions;
 export interface MessagePortContextOptions {
   port: MessagePort;
   wasmBytes: ArrayBuffer;
+  /** Cancel bootstrap only; once ready, close the context with shutdown(). */
+  signal?: AbortSignal;
 }
 
 /** Local WebSocket default. Same bind as host `rclwebd`. */
@@ -63,7 +65,8 @@ export async function createContext(
   options: InitOptions = {},
 ): Promise<RclwebContext> {
   if (typeof urlOrOptions === "object" && urlOrOptions !== null && "port" in urlOrOptions) {
-    return ownClient(await connectMessagePort(urlOrOptions.port, urlOrOptions.wasmBytes));
+    const { port, wasmBytes, signal } = urlOrOptions;
+    return ownClient(await connectMessagePort(port, wasmBytes, signal));
   }
   const resolved = resolveInitArgs(urlOrOptions, options);
   return openContext(resolved.url, resolved.options);

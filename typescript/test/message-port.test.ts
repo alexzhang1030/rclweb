@@ -42,7 +42,13 @@ test("the public context delivers a typed status using only an application-owned
   });
   let context: RclwebContext | undefined;
   try {
-    context = await createContext({ port: port1, wasmBytes: loadWasmBytes() });
+    const controller = new AbortController();
+    context = await createContext({
+      port: port1,
+      wasmBytes: loadWasmBytes(),
+      signal: controller.signal,
+    });
+    controller.abort(); // SessionReady detached the bootstrap signal.
     expect(fetch).not.toHaveBeenCalled();
     expect(ok()).toBe(false);
     expect(context.ok()).toBe(true);
@@ -85,6 +91,91 @@ test("a non-binary bootstrap response rejects and the context cannot reuse the p
       "already belongs to a context",
     );
   } finally {
+    port1.close();
+    port2.close();
+  }
+});
+
+test("a pre-aborted bootstrap leaves the port available to a subsequent context", async () => {
+  const { port1, port2 } = new MessageChannel();
+  startPeer(port2);
+  const controller = new AbortController();
+  const reason = new Error("already aborted");
+  controller.abort(reason);
+  let context: RclwebContext | undefined;
+  try {
+    await expect(
+      createContext({ port: port1, wasmBytes: loadWasmBytes(), signal: controller.signal }),
+    ).rejects.toBe(reason);
+    context = await createContext({ port: port1, wasmBytes: loadWasmBytes() });
+    expect(context.ok()).toBe(true);
+  } finally {
+    await context?.shutdown();
+    port1.close();
+    port2.close();
+  }
+});
+
+test("aborting a stalled bootstrap closes only its port and ignores a late ServerHello", async () => {
+  const other = new MessageChannel();
+  startPeer(other.port2);
+  const { port1, port2 } = new MessageChannel();
+  const closed = spyOn(port1, "close");
+  const controller = new AbortController();
+  const reason = new Error("cancel bootstrap");
+  let otherContext: RclwebContext | undefined;
+  let sent = 0;
+  const firstFrame = new Promise<void>((resolve) => {
+    port2.onmessage = () => {
+      sent++;
+      resolve();
+    };
+  });
+  try {
+    otherContext = await createContext({ port: other.port1, wasmBytes: loadWasmBytes() });
+    const pending = createContext({
+      port: port1,
+      wasmBytes: loadWasmBytes(),
+      signal: controller.signal,
+    });
+    await firstFrame;
+    controller.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+    expect(closed).toHaveBeenCalledTimes(1);
+    port2.postMessage(scriptedPeerFixtures().serverHello.slice().buffer);
+    await Bun.sleep(25);
+    expect(sent).toBe(1); // ClientHello only; no Authenticate.
+    expect(otherContext.ok()).toBe(true);
+    expect(otherContext.createNode("still-open").getName()).toBe("still-open");
+    await expect(createContext({ port: port1, wasmBytes: loadWasmBytes() })).rejects.toThrow(
+      "already belongs to a context",
+    );
+  } finally {
+    controller.abort();
+    await otherContext?.shutdown();
+    other.port1.close();
+    other.port2.close();
+    closed.mockRestore();
+    port1.close();
+    port2.close();
+  }
+});
+
+test("aborting before Wasm is ready closes the now-owned port promptly", async () => {
+  const { port1, port2 } = new MessageChannel();
+  const closed = spyOn(port1, "close");
+  const controller = new AbortController();
+  try {
+    const pending = createContext({
+      port: port1,
+      wasmBytes: loadWasmBytes(),
+      signal: controller.signal,
+    });
+    controller.abort();
+    expect(closed).toHaveBeenCalledTimes(1);
+    await expect(pending).rejects.toThrow("abort");
+  } finally {
+    closed.mockRestore();
     port1.close();
     port2.close();
   }
