@@ -48,7 +48,7 @@ pub use connection::{Transport, TransportError, run_connection};
 pub use local_dev_tls::{LocalDevTls, TlsAdvertisement};
 pub use ops::OpsState;
 pub use telemetry::{GatewayTelemetry, GatewayTelemetrySnapshot, PROCESS_TELEMETRY};
-pub use ws::{router, serve, serve_with_os_signals};
+pub use ws::{operations_router, router, serve, serve_with_os_signals, session_router};
 
 #[cfg(test)]
 mod tests {

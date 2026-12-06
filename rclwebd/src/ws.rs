@@ -43,6 +43,13 @@ impl<B> Clone for AppState<B> {
   }
 }
 
+#[derive(Clone)]
+struct OperationsRouteState {
+  config: Arc<GatewayConfig>,
+  local_dev_tls: Option<Arc<LocalDevTls>>,
+  ops: Arc<OpsState>,
+}
+
 struct WsTransport {
   socket: WebSocket,
 }
@@ -109,7 +116,7 @@ async fn ws_handler<B: RosBackend>(
 
 /// Liveness. Body stays plain `ok` (no local-dev TLS) so the R1-05 harness
 /// keeps working. During drain this remains 200 — use `/readyz` for LB.
-async fn healthz<B: RosBackend>(State(state): State<AppState<B>>) -> Response {
+async fn healthz(State(state): State<OperationsRouteState>) -> Response {
   match &state.local_dev_tls {
     Some(tls) => match tls.ensure_fresh() {
       Ok(adv) => {
@@ -134,17 +141,17 @@ async fn livez() -> Response {
   json_response(StatusCode::OK, livez_json())
 }
 
-async fn readyz<B: RosBackend>(State(state): State<AppState<B>>) -> Response {
+async fn readyz(State(state): State<OperationsRouteState>) -> Response {
   let draining = state.ops.is_draining();
   let status = if draining { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
   json_response(status, readyz_json(state.config.as_ref(), state.ops.as_ref()))
 }
 
-async fn configz<B: RosBackend>(State(state): State<AppState<B>>) -> Response {
+async fn configz(State(state): State<OperationsRouteState>) -> Response {
   json_response(StatusCode::OK, configz_json(state.config.as_ref(), state.ops.as_ref()))
 }
 
-async fn drain<B: RosBackend>(State(state): State<AppState<B>>) -> Response {
+async fn drain(State(state): State<OperationsRouteState>) -> Response {
   state.ops.begin_drain();
   eprintln!(
     "rclwebd ops {}",
@@ -158,7 +165,7 @@ async fn drain<B: RosBackend>(State(state): State<AppState<B>>) -> Response {
   json_response(StatusCode::OK, drain_json(state.ops.as_ref()))
 }
 
-async fn local_dev_tls_handler<B: RosBackend>(State(state): State<AppState<B>>) -> Response {
+async fn local_dev_tls_handler(State(state): State<OperationsRouteState>) -> Response {
   let Some(tls) = &state.local_dev_tls else {
     return json_response(
       StatusCode::NOT_FOUND,
@@ -178,7 +185,7 @@ async fn telemetryz() -> String {
   crate::telemetry::PROCESS_TELEMETRY.snapshot().to_json()
 }
 
-async fn metrics<B: RosBackend>(State(state): State<AppState<B>>) -> Response {
+async fn metrics(State(state): State<OperationsRouteState>) -> Response {
   (
     StatusCode::OK,
     [
@@ -190,15 +197,15 @@ async fn metrics<B: RosBackend>(State(state): State<AppState<B>>) -> Response {
     .into_response()
 }
 
-async fn ops_headers<B: RosBackend>(
-  State(state): State<AppState<B>>,
+async fn gateway_headers(
+  State(config): State<Arc<GatewayConfig>>,
   request: Request,
   next: Next,
 ) -> Response {
   let origin =
     request.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()).map(str::to_owned);
   let mut response = next.run(request).await;
-  apply_ops_headers(&state.config, origin.as_deref(), &mut response);
+  apply_ops_headers(&config, origin.as_deref(), &mut response);
   response
 }
 
@@ -226,26 +233,69 @@ fn apply_ops_headers(config: &GatewayConfig, origin: Option<&str>, response: &mu
   }
 }
 
-/// Gateway router: session plane plus operations endpoints.
+fn session_routes<B: RosBackend>(state: AppState<B>) -> Router {
+  Router::new().route("/ws", get(ws_handler::<B>)).with_state(state)
+}
+
+fn operations_routes(state: OperationsRouteState) -> Router {
+  Router::new()
+    .route("/healthz", get(healthz))
+    .route("/livez", get(livez))
+    .route("/readyz", get(readyz))
+    .route("/configz", get(configz))
+    .route("/drain", post(drain))
+    .route("/telemetryz", get(telemetryz))
+    .route("/metrics", get(metrics))
+    .route("/local-dev/tls", get(local_dev_tls_handler))
+    .with_state(state)
+}
+
+/// Build only the R2WP WebSocket route (`GET /ws`).
+///
+/// The host owns listener binding, serving, and shutdown. Use the same
+/// [`OpsState`] if mounting [`operations_router`] separately. Configured
+/// gateway authentication, ACLs, and admission limits still apply.
+pub fn session_router<B: RosBackend>(
+  config: Arc<GatewayConfig>,
+  backend: Arc<B>,
+  ops: Arc<OpsState>,
+) -> Router {
+  session_routes(AppState { config: Arc::clone(&config), backend, local_dev_tls: None, ops })
+    .layer(middleware::from_fn_with_state(config, gateway_headers))
+}
+
+/// Build only operations routes, including drain and optional local-dev TLS
+/// discovery. Mount this on a private listener or behind host controls; this
+/// constructor does not add HTTP authentication or start WebTransport.
+pub fn operations_router(
+  config: Arc<GatewayConfig>,
+  local_dev_tls: Option<Arc<LocalDevTls>>,
+  ops: Arc<OpsState>,
+) -> Router {
+  operations_routes(OperationsRouteState { config: Arc::clone(&config), local_dev_tls, ops })
+    .layer(middleware::from_fn_with_state(config, gateway_headers))
+}
+
+/// Gateway router used by the standalone CLI: sessions and operations on
+/// the same listener. Embedded hosts can mount the two surfaces separately.
 pub fn router<B: RosBackend>(
   config: Arc<GatewayConfig>,
   backend: Arc<B>,
   local_dev_tls: Option<Arc<LocalDevTls>>,
   ops: Arc<OpsState>,
 ) -> Router {
-  let state = AppState { config, backend, local_dev_tls, ops };
-  Router::new()
-    .route("/ws", get(ws_handler::<B>))
-    .route("/healthz", get(healthz::<B>))
-    .route("/livez", get(livez))
-    .route("/readyz", get(readyz::<B>))
-    .route("/configz", get(configz::<B>))
-    .route("/drain", post(drain::<B>))
-    .route("/telemetryz", get(telemetryz))
-    .route("/metrics", get(metrics::<B>))
-    .route("/local-dev/tls", get(local_dev_tls_handler::<B>))
-    .layer(middleware::from_fn_with_state(state.clone(), ops_headers::<B>))
-    .with_state(state)
+  session_routes(AppState {
+    config: Arc::clone(&config),
+    backend,
+    local_dev_tls: None,
+    ops: Arc::clone(&ops),
+  })
+  .merge(operations_routes(OperationsRouteState {
+    config: Arc::clone(&config),
+    local_dev_tls,
+    ops,
+  }))
+  .layer(middleware::from_fn_with_state(config, gateway_headers))
 }
 
 /// Serve until the task is dropped. Tests use this so parallel tokio

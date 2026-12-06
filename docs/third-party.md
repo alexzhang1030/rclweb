@@ -244,9 +244,9 @@ Workspace packages: `@rclweb/e2e-harness`, `@rclweb/subscribe-chatter`, `@rclweb
 | Package | Version | License |
 |---|---|---|
 | @tailwindcss/vite | 4.3.3 | MIT |
-| @tanstack/react-router | 1.170.32 | MIT |
-| @tanstack/react-router-devtools | 1.167.1 | MIT |
-| @tanstack/react-start | 1.168.49 | MIT |
+| @tanstack/react-router | 1.171.0 | MIT |
+| @tanstack/react-router-devtools | 1.167.5 | MIT |
+| @tanstack/react-start | 1.170.1 | MIT |
 | @types/mdx | 2.0.14 | MIT |
 | @types/node | 24.13.3 | MIT |
 | @types/react | 19.2.18 | MIT |

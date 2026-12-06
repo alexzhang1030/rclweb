@@ -43,6 +43,29 @@ Add `webtransport` for the HTTP/3 accept loop (intranet:
 (library + tests). `RCLWEBD_SUPPORT_ROW` is auto-detected from the
 sourced environment when unset.
 
+## Embed in an existing Axum host
+
+On the development branch, mount `session_router` to serve only `/ws`.
+The host owns the HTTP listener and its shutdown; no separate `rclwebd`
+process is necessary. The `backend` below is an `Arc<B>` for a configured
+`B: RosBackend`. Connecting to a real ROS graph still needs the native ROS
+adapter and a matching ROS environment.
+
+```rust
+use std::sync::Arc;
+use rclwebd::{OpsState, session_router};
+
+let ops = Arc::new(OpsState::new());
+let app = app.merge(session_router(Arc::clone(&config), backend, Arc::clone(&ops)));
+// Serve `app` with your existing Axum listener and shutdown signal.
+```
+
+To expose diagnostics and drain, mount
+`rclwebd::operations_router(config, None, ops)` on a separate private
+listener, sharing the same config and state. The session router does not
+mount ops, add authentication beyond the supplied gateway config, or start
+WebTransport. The standalone CLI still exposes both sets of routes.
+
 ## Artifact
 
 One support row per process

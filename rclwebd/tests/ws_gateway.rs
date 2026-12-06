@@ -943,3 +943,120 @@ async fn isolation_headers_opt_in() {
   assert!(headers.contains("cross-origin-embedder-policy: require-corp"));
   assert!(headers.contains("access-control-allow-origin: https://app.example"));
 }
+
+#[tokio::test]
+async fn embedded_session_router_keeps_operations_private() {
+  use axum::{Router, routing::get};
+  use rclweb::{CdrEndian, CdrReader, CdrWriter};
+  use rclwebd::{GatewayConfig, OpsState, operations_router, session_router};
+  use std::sync::Arc;
+  use std::time::Duration;
+
+  let backend = Arc::new(common::MockBackend::default());
+  let config =
+    Arc::new(GatewayConfig { gateway_instance_id: "gw-test".to_owned(), ..Default::default() });
+  let ops = Arc::new(OpsState::new());
+  let session_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("session bind");
+  let ops_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("ops bind");
+  let addr = session_listener.local_addr().expect("session addr").to_string();
+  let ops_addr = ops_listener.local_addr().expect("ops addr").to_string();
+
+  let app = Router::new()
+    .route("/app-status", get(|| async { "host-alive" }))
+    .merge(session_router(Arc::clone(&config), Arc::clone(&backend), Arc::clone(&ops)));
+  let private_ops = operations_router(config, None, Arc::clone(&ops));
+  let (stop, stopped) = tokio::sync::oneshot::channel();
+  let server = tokio::spawn(async move {
+    axum::serve(session_listener, app)
+      .with_graceful_shutdown(async {
+        let _ = stopped.await;
+      })
+      .await
+      .expect("serve host");
+  });
+  let ops_server = tokio::spawn(async move {
+    axum::serve(ops_listener, private_ops).await.expect("serve ops");
+  });
+
+  let (status, _, body) = http_get(&addr, "/app-status").await;
+  assert_eq!((status, body.as_str()), (200, "host-alive"));
+  for path in
+    ["/healthz", "/livez", "/readyz", "/configz", "/telemetryz", "/metrics", "/local-dev/tls"]
+  {
+    assert_eq!(http_get(&addr, path).await.0, 404, "{path} must be absent on session listener");
+  }
+  let drain_request = |host: &str| {
+    format!(
+      "POST /drain HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+  };
+  assert_eq!(http_exchange(&addr, &drain_request(&addr)).await.0, 404);
+  assert!(!ops.is_draining());
+  for path in ["/healthz", "/livez", "/readyz", "/configz", "/telemetryz", "/metrics"] {
+    assert_eq!(http_get(&ops_addr, path).await.0, 200, "{path} must be on ops listener");
+  }
+  assert_eq!(http_get(&ops_addr, "/ws").await.0, 404);
+  let (status, _, body) = http_get(&ops_addr, "/local-dev/tls").await;
+  assert_eq!(status, 404);
+  assert!(body.contains("local_dev_tls_disabled"), "route exists but TLS is disabled");
+
+  let mut client = TestClient::connect(&addr).await;
+  ready_session(&mut client).await;
+  client
+    .send_control(&TestClient::open_topic_msg(
+      &corr(0xB2),
+      7,
+      0,
+      "/status",
+      "std_msgs/msg/String",
+      1,
+    ))
+    .await;
+  expect_channel_ready_then_optional_delta(&mut client).await;
+  assert_eq!(backend.created.lock().unwrap()[0].topic, "/status");
+  let mut writer = CdrWriter::new_default(CdrEndian::Little).expect("writer");
+  writer.write_string("host status OK", None).expect("encode status");
+  assert!(backend.emit(1, &writer.to_bytes()));
+  let (bytes, _) = client.recv_ingested().await.expect("status");
+  let frame = parse_frame(&bytes, None).expect("parse sample");
+  assert_eq!((frame.opcode, frame.channel_id, frame.sequence), (OPCODE_ROS_SAMPLE, 7, 0));
+  let FramePayload::Application(payload) = frame.payload else {
+    panic!("sample payload");
+  };
+  let mut reader = CdrReader::open_default(payload).expect("open cdr");
+  assert_eq!(reader.read_string(None).expect("decode"), "host status OK");
+
+  assert_eq!(http_exchange(&ops_addr, &drain_request(&ops_addr)).await.0, 200);
+  assert_eq!(http_get(&ops_addr, "/readyz").await.0, 503);
+  let result = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await;
+  assert!(matches!(result, Err(tokio_tungstenite::tungstenite::Error::Http(response))
+    if response.status() == 503));
+  client.send_control(&TestClient::heartbeat_msg(1)).await;
+  let (_, effects) = client.recv_ingested().await.expect("heartbeat after drain");
+  assert!(effects.heartbeat);
+  client.send_control(&TestClient::close_channel_msg(&corr(0xC3), 7)).await;
+  tokio::time::timeout(Duration::from_secs(5), async {
+    while backend.live_subscriptions() != 0 {
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+  })
+  .await
+  .expect("subscription released");
+  drop(client);
+  stop.send(()).expect("shutdown send");
+  tokio::time::timeout(Duration::from_secs(5), server).await.expect("shutdown").expect("join");
+  ops_server.abort();
+}
+
+#[tokio::test]
+async fn standalone_router_still_mounts_both_surfaces() {
+  let (addr, _backend) = start_gateway().await;
+  for path in ["/healthz", "/livez", "/readyz", "/configz", "/telemetryz", "/metrics"] {
+    assert_eq!(http_get(&addr, path).await.0, 200, "missing standalone route {path}");
+  }
+  let (status, _, body) = http_get(&addr, "/local-dev/tls").await;
+  assert_eq!(status, 404);
+  assert!(body.contains("local_dev_tls_disabled"));
+  let mut client = TestClient::connect(&addr).await;
+  ready_session(&mut client).await;
+}
