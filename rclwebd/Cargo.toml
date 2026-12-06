@@ -48,3 +48,7 @@ tokio-tungstenite.workspace = true
 name = "rclwebd"
 path = "src/main.rs"
 required-features = ["ros"]
+
+[[example]]
+name = "status_monitor"
+required-features = ["ros"]
