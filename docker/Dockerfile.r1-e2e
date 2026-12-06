@@ -44,7 +44,7 @@ COPY . /workspace
 
 RUN bun install --frozen-lockfile \
   && . /opt/ros/jazzy/setup.sh \
-  && cargo build --locked -p rclwebd --features ros --release \
+  && cargo build --locked -p rclwebd --features ros --release --bin rclwebd --example status_monitor \
   && bun run scripts/build-wasm.ts \
   && bun run --filter rcl-web build
 

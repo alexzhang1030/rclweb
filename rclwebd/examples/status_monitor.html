@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>ROS 2 status monitor</title>
+    <style>
+      :root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif; }
+      main { margin: 3rem auto; width: min(90%, 36rem); }
+      dl { display: grid; grid-template-columns: 8rem 1fr; gap: .5rem; }
+      dt { font-weight: 600; }
+      dd { margin: 0; overflow-wrap: anywhere; }
+      #value { font-size: 1.5rem; }
+      #state[data-state=receiving] { color: light-dark(#17633e, #7bd5ab); }
+      #state[data-state=stale], #state[data-state=error] { color: light-dark(#9a3412, #ffb185); }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>ROS 2 status monitor</h1>
+      <p>Read-only subscription to <code>/status</code> (<code>std_msgs/msg/String</code>).</p>
+      <dl>
+        <dt>Connection</dt><dd id="state" data-state="connecting" role="status">Connecting</dd>
+        <dt>Latest value</dt><dd id="value">—</dd>
+        <dt>Samples</dt><dd id="count">0</dd>
+        <dt>Last received</dt><dd id="last">—</dd>
+      </dl>
+    </main>
+    <script type="module">
+      import { createContext, std_msgs } from "/sdk/index.js";
+
+      const state = document.querySelector("#state");
+      const value = document.querySelector("#value");
+      const count = document.querySelector("#count");
+      const last = document.querySelector("#last");
+      let total = 0;
+      let lastAt;
+      let context;
+      let node;
+      let disposed = false;
+      const show = (kind, message) => {
+        state.dataset.state = kind;
+        state.textContent = message;
+      };
+      const startedAt = performance.now();
+      const timer = setInterval(() => {
+        if (performance.now() - (lastAt ?? startedAt) > 5000) {
+          show("stale", lastAt === undefined
+            ? "No status received yet. Check the Jazzy talker and gateway."
+            : "No recent samples");
+        }
+      }, 1000);
+
+      try {
+        const ws = new URL("/ws", location.href);
+        ws.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+        context = await createContext(ws.href, {
+          wasmUrl: new URL("/sdk/rclweb.wasm", location.href),
+          transport: "websocket",
+          reconnect: true,
+        });
+        node = context.createNode("status_monitor");
+        node.createSubscription(std_msgs.msg.String, "/status", 10, (sample) => {
+          lastAt = performance.now();
+          value.textContent = sample.data;
+          count.textContent = String(++total);
+          last.textContent = new Date().toLocaleTimeString();
+          show("receiving", "Receiving");
+        });
+        show("waiting", "Waiting for the first status sample");
+      } catch (error) {
+        clearInterval(timer);
+        show("error", error instanceof Error ? error.message : String(error));
+      }
+
+      addEventListener("pagehide", () => {
+        if (disposed) return;
+        disposed = true;
+        clearInterval(timer);
+        node?.destroy();
+        void context?.shutdown();
+      });
+    </script>
+  </body>
+</html>
