@@ -14,7 +14,7 @@ use rclweb::{
   BootstrapRecord, CdrEndian, CdrReader, CdrWriter, FramePayload, OPCODE_CONTROL_CBOR,
   OPCODE_ROS_SAMPLE, parse_frame,
 };
-use rclwebd::ros::RclBackend;
+use rclwebd::ros::{EmbeddedRosRuntime, RclBackend};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -76,6 +76,16 @@ async fn open_ready_channel(
   operation_kind: u64,
   topic: &str,
 ) {
+  open_ready_channel_for_domain(client, channel_id, operation_kind, topic, DOMAIN).await;
+}
+
+async fn open_ready_channel_for_domain(
+  client: &mut TestClient,
+  channel_id: u32,
+  operation_kind: u64,
+  topic: &str,
+  domain_id: u8,
+) {
   client
     .send_control(&TestClient::open_topic_msg_on_domain(
       &corr(channel_id as u8),
@@ -84,7 +94,7 @@ async fn open_ready_channel(
       topic,
       "std_msgs/msg/String",
       1,
-      DOMAIN,
+      domain_id,
     ))
     .await;
   // Skip GraphDelta (kind 4) from a prior OpenChannel; take ChannelReady (9).
@@ -184,4 +194,128 @@ async fn live_talker_reaches_websocket_client_and_publish_crosses_dds() {
   let _ = talker.kill();
   let _ = talker.wait();
   result.expect("e2e body");
+}
+
+const EMBEDDED_TOPIC: &str = "/rclweb_embedded_status";
+const FIRST_DOMAIN: u8 = 46;
+const SECOND_DOMAIN: u8 = 47;
+
+struct StatusTalker(Child);
+
+impl StatusTalker {
+  fn start(domain_id: u8, value: &str) -> Self {
+    Self(
+      Command::new("ros2")
+        .args([
+          "topic",
+          "pub",
+          "--rate",
+          "5",
+          EMBEDDED_TOPIC,
+          "std_msgs/msg/String",
+          &format!("{{data: '{value}'}}"),
+        ])
+        .env("ROS_DOMAIN_ID", domain_id.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start live Jazzy status talker"),
+    )
+  }
+}
+
+impl Drop for StatusTalker {
+  fn drop(&mut self) {
+    let _ = self.0.kill();
+    let _ = self.0.wait();
+  }
+}
+
+fn owned_runtime(domain_id: u8, name: &str) -> EmbeddedRosRuntime {
+  use rclwebd::{AclMode, AclOperation, AclPolicy, AclRule, GatewayConfig};
+  EmbeddedRosRuntime::start(
+    name,
+    GatewayConfig {
+      gateway_instance_id: name.to_owned(),
+      domain_id,
+      support_row: rclwebd::support_row_from_env().expect("ROS support row"),
+      acl_mode: AclMode::Enforce,
+      acl: Some(AclPolicy {
+        revision: None,
+        rules: vec![AclRule {
+          subjects: vec!["anonymous".to_owned()],
+          operations: vec![AclOperation::Subscribe],
+          names: vec![EMBEDDED_TOPIC.to_owned()],
+        }],
+      }),
+      ..GatewayConfig::default()
+    },
+  )
+  .expect("start independent native ROS context")
+}
+
+async fn next_status(peer: &mut TestClient) -> String {
+  loop {
+    let (bytes, _) = peer.recv_ingested().await.expect("live status connection");
+    if let Some((channel, _, status)) = try_decode_sample_string(&bytes) {
+      assert_eq!(channel, 7);
+      return status;
+    }
+  }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn embedded_ros_contexts_shutdown_independently_on_one_host() {
+  let first = owned_runtime(FIRST_DOMAIN, "embedded_first");
+  let second = owned_runtime(SECOND_DOMAIN, "embedded_second");
+  let _first_talker = StatusTalker::start(FIRST_DOMAIN, "first-domain");
+  let second_talker = StatusTalker::start(SECOND_DOMAIN, "second-domain");
+  let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("host bind");
+  let addr = listener.local_addr().expect("host address").to_string();
+  let app = axum::Router::new()
+    .nest("/first", first.session_router())
+    .nest("/second", second.session_router());
+  let server = tokio::spawn(async move {
+    axum::serve(listener, app).await.expect("same host");
+  });
+
+  let mut first_peer = TestClient::connect_path(&addr, "/first/ws").await;
+  let mut second_peer = TestClient::connect_path(&addr, "/second/ws").await;
+  ready(&mut first_peer).await;
+  ready(&mut second_peer).await;
+  open_ready_channel_for_domain(&mut first_peer, 7, 0, EMBEDDED_TOPIC, FIRST_DOMAIN).await;
+  open_ready_channel_for_domain(&mut second_peer, 7, 0, EMBEDDED_TOPIC, SECOND_DOMAIN).await;
+  assert_eq!(next_status(&mut first_peer).await, "first-domain");
+  assert_eq!(next_status(&mut second_peer).await, "second-domain");
+
+  tokio::time::timeout(Duration::from_secs(10), first.shutdown())
+    .await
+    .expect("bounded first shutdown")
+    .expect("join first context");
+  tokio::time::timeout(Duration::from_secs(5), async {
+    while first_peer.recv_raw().await.is_some() {}
+  })
+  .await
+  .expect("first peer received connection close");
+  let rejected = tokio_tungstenite::connect_async(format!("ws://{addr}/first/ws")).await;
+  assert!(matches!(rejected, Err(tokio_tungstenite::tungstenite::Error::Http(response))
+    if response.status() == 503));
+
+  // A previously buffered sample cannot satisfy this assertion: the new value
+  // is first published after the other real context finished shutting down.
+  drop(second_talker);
+  let _continued_talker = StatusTalker::start(SECOND_DOMAIN, "second-after-first-close");
+  tokio::time::timeout(Duration::from_secs(15), async {
+    loop {
+      match next_status(&mut second_peer).await.as_str() {
+        "second-domain" => {}
+        "second-after-first-close" => break,
+        other => panic!("unexpected status on second domain: {other}"),
+      }
+    }
+  })
+  .await
+  .expect("same second session still receives live DDS data");
+  second.shutdown().await.expect("join second context");
+  server.abort();
 }

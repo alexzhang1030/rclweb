@@ -123,12 +123,20 @@ pub struct RclBackend {
 impl RclBackend {
   /// Initialize rcl on `domain_id` and start the attachment thread.
   pub fn spawn(domain_id: u8) -> Result<Self, BackendError> {
+    Self::spawn_named(domain_id, &format!("rclwebd_{}", std::process::id()))
+  }
+
+  pub(super) fn spawn_named(domain_id: u8, node_name: &str) -> Result<Self, BackendError> {
+    if node_name.is_empty() || node_name.as_bytes().contains(&0) {
+      return Err(BackendError::new(13, "invalid ROS node name"));
+    }
+    let node_name = node_name.to_owned();
     let capacity = usize::try_from(QueueLimits::default().command_capacity).unwrap_or(1024);
     let (command_tx, command_rx) = sync_channel::<Command>(capacity);
     let (init_tx, init_rx) = sync_channel::<Result<GuardTrigger, BackendError>>(1);
     let thread = std::thread::Builder::new()
       .name("rclwebd-ros".to_owned())
-      .spawn(move || worker_entry(domain_id, &init_tx, &command_rx))
+      .spawn(move || worker_entry(domain_id, &node_name, &init_tx, &command_rx))
       .map_err(|err| BackendError::new(13, format!("spawn ros thread: {err}")))?;
     let trigger = match init_rx.recv() {
       Ok(Ok(trigger)) => trigger,
@@ -379,10 +387,11 @@ struct Worker {
 
 fn worker_entry(
   domain_id: u8,
+  node_name: &str,
   init_tx: &SyncSender<Result<GuardTrigger, BackendError>>,
   commands: &std::sync::mpsc::Receiver<Command>,
 ) {
-  let mut worker = match Worker::init(domain_id) {
+  let mut worker = match Worker::init(domain_id, node_name) {
     Ok(worker) => {
       let _ = init_tx.send(Ok(worker.guard.trigger_handle()));
       worker
@@ -432,11 +441,10 @@ fn check_adapter_probe() -> Result<(), BackendError> {
 }
 
 impl Worker {
-  fn init(domain_id: u8) -> Result<Self, BackendError> {
+  fn init(domain_id: u8, node_name: &str) -> Result<Self, BackendError> {
     check_adapter_probe()?;
-    let node_name = format!("rclwebd_{}", std::process::id());
     let mut attachment =
-      Attachment::init(usize::from(domain_id), &node_name).map_err(map_rcl_error)?;
+      Attachment::init(usize::from(domain_id), node_name).map_err(map_rcl_error)?;
     let guard = GuardCondition::create(&mut attachment).map_err(map_rcl_error)?;
     let wait_set = WaitSet::new(attachment.context_ptr(), 4, 0, 4, 1).map_err(map_rcl_error)?;
     let take = TakeBuffer::new().map_err(map_rcl_error)?;

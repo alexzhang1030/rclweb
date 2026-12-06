@@ -66,6 +66,45 @@ listener, sharing the same config and state. The session router does not
 mount ops, add authentication beyond the supplied gateway config, or start
 WebTransport. The standalone CLI still exposes both sets of routes.
 
+### Own ROS lifetimes in the host
+
+With the `ros` feature and a sourced matching ROS environment, use
+`rclwebd::ros::EmbeddedRosRuntime` to own a native context and named
+node. Starting a second owner starts a second native attachment thread
+and context, not just another WebSocket session. The host chooses
+where to mount both routers and when to close each owner:
+
+```rust
+use rclwebd::{GatewayConfig, ros::EmbeddedRosRuntime};
+
+let first = EmbeddedRosRuntime::start("first_monitor", GatewayConfig::default())?;
+let second = EmbeddedRosRuntime::start("second_monitor", GatewayConfig::default())?;
+let app = axum::Router::new()
+    .nest("/first", first.session_router())
+    .nest("/second", second.session_router());
+// Serve app on a host-owned listener. When the first panel closes:
+first.shutdown().await?;
+// The existing /second/ws sessions and host listener stay up.
+```
+
+`start` waits for ROS initialization; call it on a blocking thread when
+startup must not block an async executor. `shutdown` consumes the owner,
+closes its WebSockets, waits for their cleanup, and joins ROS off the
+async executor. Its mounted endpoint now rejects new upgrades. Use
+explicit shutdown to wait for completion; dropping the owner is an
+emergency fallback that signals closure without awaiting live sessions.
+No operations endpoints or WebTransport listener are started by this API.
+
+The browser SDK still opens channels in ROS domain 0. The native
+isolation test uses the protocol client with explicit domain IDs, two
+real Jazzy publishers and one host listener. It checks a newly published
+sample after one runtime closes. To reproduce:
+
+```bash
+docker compose -f docker/compose.r1-e2e.yml build e2e
+docker compose -f docker/compose.r1-e2e.yml run --rm e2e embedded-ros-test
+```
+
 ## Artifact
 
 One support row per process

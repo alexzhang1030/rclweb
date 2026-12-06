@@ -18,6 +18,12 @@ export RCLWEBD_BIND="${RCLWEBD_BIND:-127.0.0.1:8794}"
 export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}"
 export RCLWEBD_SUPPORT_ROW="${RCLWEBD_SUPPORT_ROW:-J-FT}"
 
+if [[ "${1:-}" == embedded-ros-test ]]; then
+  export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+  exec cargo test --locked --release -p rclwebd --features ros --test ros_gateway_e2e \
+    embedded_ros_contexts_shutdown_independently_on_one_host -- --exact --nocapture
+fi
+
 cleanup() {
   if [[ -n "${TALKER_PID:-}" ]]; then
     kill "${TALKER_PID}" >/dev/null 2>&1 || true
