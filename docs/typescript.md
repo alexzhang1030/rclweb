@@ -340,13 +340,21 @@ const modeService = node.createClient(my_interfaces.srv.SetMode, "set_mode");
 const request = new my_interfaces.srv.SetMode.Request();
 const response = await modeService.sendRequest(request);
 
+const watch = node.createActionClient(my_interfaces.action.Watch, "watch");
+watch.onFeedback((feedback) => console.log(feedback));
+const goal = watch.sendGoal(new my_interfaces.action.Watch.Goal());
+const result = await goal.result;
+// To cancel a live goal instead: watch.cancel(await goal.operationId);
+
 ```
 
 The generated classes use ROS field names, `bigint` for 64-bit integers,
 and `Uint8Array` for byte arrays. The same CDR codec handles nested message
-classes and typed service request/response. Built-in message paths and
-untyped service CDR remain available. Custom actions still use the existing
-raw CDR path; typed native action support is not part of this codec opt-in.
+classes, typed service request/response and action client goal/feedback/result.
+The existing cancellation API targets a single operation ID. The corresponding
+typed result promise rejects on native canceled/aborted terminal status.
+Built-in and raw CDR paths remain available; this opt-in does not add typed
+custom browser-side action servers.
 Use a runtime `.ts` module, not `.d.ts`, for codecs. Supply all non-built-in
 nested layouts together in the same generated module. Missing codecs,
 conflicting names, invalid fields, invalid CDR, recursive layouts and payloads

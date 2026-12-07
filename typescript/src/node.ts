@@ -31,6 +31,7 @@ import {
   type MessageType,
 } from "./interfaces.ts";
 import { hasCustomCodec } from "./generated-codecs.ts";
+import { decodeNativeActionResult } from "./cdr-le.ts";
 import { qosToOptions, type QoSInput } from "./qos.ts";
 import { decodeOpPayload, encodeOpPayload, reviveGenerated } from "./generated-value.ts";
 import {
@@ -48,6 +49,13 @@ type ServiceType<Req, Res> = {
   readonly typeName: string;
   readonly Request: MessageType<Req>;
   readonly Response: MessageType<Res>;
+};
+
+type ActionType<G, R, F> = {
+  readonly typeName: string;
+  readonly Goal: MessageType<G>;
+  readonly Result: MessageType<R>;
+  readonly Feedback: MessageType<F>;
 };
 
 /** rclcpp `get_topic_names_and_types` row. */
@@ -168,11 +176,13 @@ export class ActionClient<G = Uint8Array, R = Uint8Array, F = Uint8Array> {
   readonly name: string;
   readonly typeName: string;
   #inner: Promise<SessionActionClient>;
+  #codecType: string;
 
-  constructor(name: string, typeName: string, inner: Promise<SessionActionClient>) {
+  constructor(name: string, typeName: string, inner: Promise<SessionActionClient>, codecType = typeName) {
     this.name = name;
     this.typeName = typeName;
     this.#inner = inner;
+    this.#codecType = codecType;
     void inner.catch(() => {});
   }
 
@@ -187,13 +197,16 @@ export class ActionClient<G = Uint8Array, R = Uint8Array, F = Uint8Array> {
 
   sendGoal(goal: G): { operationId: Promise<Uint8Array>; result: Promise<R> } {
     const sent = this.#inner.then((client) =>
-      client.sendGoal(encodeOpPayload(this.typeName, "Goal", goal)),
+      client.sendGoal(encodeOpPayload(this.#codecType, "Goal", goal)),
     );
     return {
       operationId: sent.then((s) => s.operationId),
       result: sent.then(async (s) => {
         const bytes = await s.result;
-        return decodeOpPayload(this.typeName, "Result", bytes) as R;
+        const section = generatedOpTypeName(this.#codecType, "Result");
+        return (section && hasCustomCodec(section)
+          ? decodeNativeActionResult(section, bytes)
+          : decodeOpPayload(this.#codecType, "Result", bytes)) as R;
       }),
     };
   }
@@ -201,7 +214,7 @@ export class ActionClient<G = Uint8Array, R = Uint8Array, F = Uint8Array> {
   onFeedback(callback: (feedback: F, operationId: Uint8Array) => void): void {
     void this.#inner.then((client) => {
       client.onFeedback((bytes, operationId) => {
-        callback(decodeOpPayload(this.typeName, "Feedback", bytes) as F, operationId);
+        callback(decodeOpPayload(this.#codecType, "Feedback", bytes) as F, operationId);
       });
     });
   }
@@ -219,23 +232,25 @@ export class ActionServer<G = Uint8Array, R = Uint8Array, F = Uint8Array> {
   readonly name: string;
   readonly typeName: string;
   #inner: Promise<SessionActionServer>;
+  #codecType: string;
 
-  constructor(name: string, typeName: string, inner: Promise<SessionActionServer>) {
+  constructor(name: string, typeName: string, inner: Promise<SessionActionServer>, codecType = typeName) {
     this.name = name;
     this.typeName = typeName;
     this.#inner = inner;
+    this.#codecType = codecType;
     void inner.catch(() => {});
   }
 
   sendFeedback(operationId: Uint8Array, feedback: F): void {
     void this.#inner.then((server) => {
-      server.sendFeedback(operationId, encodeOpPayload(this.typeName, "Feedback", feedback));
+      server.sendFeedback(operationId, encodeOpPayload(this.#codecType, "Feedback", feedback));
     });
   }
 
   sendResult(operationId: Uint8Array, result: R): void {
     void this.#inner.then((server) => {
-      server.sendResult(operationId, encodeOpPayload(this.typeName, "Result", result));
+      server.sendResult(operationId, encodeOpPayload(this.#codecType, "Result", result));
     });
   }
 
@@ -273,7 +288,7 @@ export class Node {
   #subscriptions: Subscription<unknown>[] = [];
   #clients: Client<unknown, unknown>[] = [];
   #services: Service[] = [];
-  #actionClients: ActionClient[] = [];
+  #actionClients: ActionClient<unknown, unknown, unknown>[] = [];
   #actionServers: ActionServer[] = [];
   #timers: WallTimer[] = [];
 
@@ -431,7 +446,7 @@ export class Node {
     serviceName: string,
   ): Client<Uint8Array, Uint8Array>;
   createClient(type: { readonly typeName: string }, serviceName: string): Client<unknown, unknown> {
-    const codecType = serviceCodecType(type);
+    const codecType = operationCodecType(type, "Request");
     const name = resolveName(this.namespace, serviceName);
     const inner = this.#client.session.createServiceClient(name, type.typeName);
     const client = new Client<unknown, unknown>(name, type.typeName, inner, codecType);
@@ -452,7 +467,7 @@ export class Node {
     serviceName: string,
     handler: (request: never) => unknown,
   ): Service {
-    const codecType = serviceCodecType(type);
+    const codecType = operationCodecType(type, "Request");
     const name = resolveName(this.namespace, serviceName);
     const typeName = type.typeName;
     const inner = this.#client.session.createServiceServer(
@@ -470,14 +485,7 @@ export class Node {
     return service;
   }
 
-  createActionClient(
-    type: typeof MeasureSequence,
-    actionName: string,
-  ): ActionClient<
-    MeasureSequence_Goal,
-    MeasureSequence_Result,
-    MeasureSequence_Feedback
-  >;
+  createActionClient<G, R, F>(type: ActionType<G, R, F>, actionName: string): ActionClient<G, R, F>;
   createActionClient(
     type: { readonly typeName: string },
     actionName: string,
@@ -485,10 +493,11 @@ export class Node {
   createActionClient(
     type: { readonly typeName: string },
     actionName: string,
-  ): ActionClient {
+  ): ActionClient<unknown, unknown, unknown> {
+    const codecType = operationCodecType(type, "Goal");
     const name = resolveName(this.namespace, actionName);
     const inner = this.#client.session.createActionClient(name, type.typeName);
-    const client = new ActionClient(name, type.typeName, inner);
+    const client = new ActionClient<unknown, unknown, unknown>(name, type.typeName, inner, codecType);
     this.#actionClients.push(client);
     return client;
   }
@@ -526,14 +535,16 @@ export class Node {
   ): ActionServer {
     const name = resolveName(this.namespace, actionName);
     const typeName = type.typeName;
+    const section = generatedOpTypeName(typeName, "Goal");
+    const codecType = section && hasCustomCodec(section) ? "" : typeName;
     const inner = this.#client.session.createActionServer(name, typeName, {
       onGoal: handlers.onGoal
         ? (goal, operationId) =>
-            handlers.onGoal!(decodeOpPayload(typeName, "Goal", goal) as never, operationId)
+            handlers.onGoal!(decodeOpPayload(codecType, "Goal", goal) as never, operationId)
         : undefined,
       onCancel: handlers.onCancel,
     });
-    const server = new ActionServer(name, typeName, inner);
+    const server = new ActionServer(name, typeName, inner, codecType);
     this.#actionServers.push(server);
     return server;
   }
@@ -615,8 +626,7 @@ function requireTopicCodec(typeName: string): void {
   }
 }
 
-function serviceCodecType(type: { readonly typeName: string }): string {
-  const section = "Request";
+function operationCodecType(type: { readonly typeName: string }, section: "Request" | "Goal"): string {
   // Bare {typeName} calls keep the raw CDR API; a generated value opts into
   // typed operations and must have an available operation-section codec.
   const layout = generatedOpTypeName(type.typeName, section);

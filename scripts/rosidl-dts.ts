@@ -1145,7 +1145,7 @@ export function emitTs(packages: IrPackage[], banner = REPO_BANNER): string {
     parts.splice(1, 0, 'import { registerGeneratedInterfaces } from "rcl-web";');
     parts.push(
       "const catalog = { layouts: GENERATED_LAYOUTS, topics: GENERATED_MSG_TYPE_NAMES,",
-      "  operations: Object.fromEntries(Object.entries(GENERATED_OP_TYPES).filter(([name]) => name.includes(\"/srv/\"))), create: createGenerated };",
+      "  operations: GENERATED_OP_TYPES, create: createGenerated };",
       "export function enableGeneratedCodecs(): void {",
       "  registerGeneratedInterfaces(catalog);",
       "}",

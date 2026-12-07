@@ -319,6 +319,24 @@ export function decodeGeneratedCdr(
   }
 }
 
+/** Decode the native GetResult_Response without changing the CDR body origin. */
+export function decodeNativeActionResult(typeName: string, cdr: Uint8Array): object {
+  if (!hasCustomCodec(typeName) || cdr[0] !== 0 || cdr.length > CUSTOM_CDR_MAX_BYTES) {
+    throw new Error(`invalid native result for ${typeName}`);
+  }
+  const reader = new CdrLeReader(cdr);
+  const status = reader.i8();
+  // A ROS terminal response is still routed by wire operation ID.
+  if (status === 5) throw new Error("ROS action goal canceled");
+  if (status === 6) throw new Error("ROS action goal aborted");
+  if (status !== 4) throw new Error(`unexpected ROS action terminal status ${status}`);
+  const result = readCatalogCdr(typeName, reader, { remaining: CUSTOM_CDR_MAX_ITEMS });
+  if (!result || reader.remaining() < 0 || reader.remaining() > 3) {
+    throw new Error(`invalid native result for ${typeName}`);
+  }
+  return result;
+}
+
 function readPrimitiveScalars(r: CdrLeReader): PrimitiveScalars {
   const msg = new PrimitiveScalars();
   msg.bool_value = r.bool();

@@ -2097,6 +2097,18 @@ unsafe extern "C" {
     ) -> rcl_ret_t;
 }
 unsafe extern "C" {
+    pub fn rcl_action_take_feedback(
+        action_client: *const rcl_action_client_t,
+        ros_feedback: *mut ::std::os::raw::c_void,
+    ) -> rcl_ret_t;
+}
+unsafe extern "C" {
+    pub fn rcl_action_take_status(
+        action_client: *const rcl_action_client_t,
+        ros_status_array: *mut ::std::os::raw::c_void,
+    ) -> rcl_ret_t;
+}
+unsafe extern "C" {
     pub fn rcl_action_send_result_request(
         action_client: *const rcl_action_client_t,
         ros_result_request: *const ::std::os::raw::c_void,

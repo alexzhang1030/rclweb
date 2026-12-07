@@ -9,14 +9,15 @@
 //! contract fails at the source instead of on the peer.
 
 use crate::backend::{
-  ActionInbound, ChannelSpec, EntityId, GraphEndpointInfo, RosBackend, ServiceRequest,
-  SubscriptionSample,
+  ActionInbound, BackendError, ChannelSpec, EntityId, GraphEndpointInfo, RosBackend,
+  ServiceRequest, SubscriptionSample,
 };
 use crate::budgets::SampleWriteQueue;
 use crate::config::{ActiveTransport, GatewayConfig, new_session_id};
 use crate::control;
 use crate::qos::{RequestedQos, resolve_effective};
 use bytes::Bytes;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use rclweb::protocol::control::{
   CONTROL_KIND_AUTHENTICATE, CONTROL_KIND_CLOSE_CHANNEL, CONTROL_KIND_ERROR,
   CONTROL_KIND_HEARTBEAT, CONTROL_KIND_OPEN_CHANNEL,
@@ -32,7 +33,7 @@ use rclweb::{
   encode_bootstrap_error, encode_control_frame, encode_extension_area, encode_frame,
   encode_server_hello, parse_bootstrap, parse_frame, write_frame_header,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tokio::sync::mpsc;
 
 /// Transport failure (connection-fatal).
@@ -87,12 +88,25 @@ struct ConnState<'a> {
   graph_generation: Option<u64>,
   /// Effective identity from Authenticate (SessionReady field 21); ACL input.
   subject: String,
+  pending_action_goals: HashSet<(u32, [u8; 16])>,
+  pending_action_cancels: HashSet<(u32, [u8; 16])>,
 }
 
 #[derive(Default)]
 struct Outcome {
   outbound: Vec<Bytes>,
   close: bool,
+  action_work: Option<DeferredActionWork>,
+}
+
+const MAX_PENDING_GOALS: usize = 64;
+
+struct DeferredActionWork {
+  cancel: bool,
+  channel_id: u32,
+  entity: EntityId,
+  operation_id: [u8; 16],
+  payload: Bytes,
 }
 
 const BOOTSTRAP_ERROR_CODES: [u8; 6] = [1, 2, 4, 16, 24, 25];
@@ -134,6 +148,8 @@ impl<'a> ConnState<'a> {
       channels: HashMap::new(),
       graph_generation: None,
       subject: crate::auth::ANONYMOUS_SUBJECT.to_owned(),
+      pending_action_goals: HashSet::new(),
+      pending_action_cancels: HashSet::new(),
     }
   }
 
@@ -533,7 +549,9 @@ impl<'a> ConnState<'a> {
       OperationKind::TopicPublish => backend.create_publisher(&spec).await,
       OperationKind::ServiceClient => backend.create_client(&spec).await,
       OperationKind::ServiceServer => backend.create_service(&spec, service_tx.clone()).await,
-      OperationKind::ActionClient => backend.create_action_client(&spec).await,
+      OperationKind::ActionClient => {
+        backend.create_action_client_with_events(&spec, action_tx.clone()).await
+      }
       OperationKind::ActionServer => backend.create_action_server(&spec, action_tx.clone()).await,
     };
     match created {
@@ -768,39 +786,40 @@ impl<'a> ConnState<'a> {
     let entity = runtime.entity;
     let channel_id = frame.channel_id;
     let kind = runtime.kind;
-    let priority = runtime.priority;
     let payload = frame_payload_bytes(inbound, frame);
 
     match (kind, frame.opcode) {
       (OperationKind::ActionClient, OPCODE_ACTION_GOAL) => {
-        match backend.send_action_goal(entity, opid, payload).await {
-          Ok(result) => {
-            let Some(runtime) = self.channels.get_mut(&channel_id) else {
-              return;
-            };
-            let seq = Self::next_op_seq_out(runtime, opid);
-            let header = FrameHeader {
-              version: 0,
-              opcode: OPCODE_ACTION_RESULT,
-              flags: FLAG_ROS_RELIABLE,
-              channel_id,
-              sequence: seq,
-              source_time_ns: 0,
-              priority,
-              clock_id: 0,
-            };
-            self.push_app_frame(outcome, &header, Some(opid), &result);
-          }
-          Err(err) => {
-            let reply = control::channel_error(channel_id, err.code, &err.message);
-            self.push_control(outcome, &reply);
-          }
+        if self.pending_action_goals.len() + self.pending_action_cancels.len() >= MAX_PENDING_GOALS
+          || !self.pending_action_goals.insert((channel_id, opid))
+        {
+          let reply = control::channel_error(channel_id, 13, "action_goal_pending_limit");
+          self.push_control(outcome, &reply);
+          return;
         }
+        outcome.action_work = Some(DeferredActionWork {
+          cancel: false,
+          channel_id,
+          entity,
+          operation_id: opid,
+          payload,
+        });
       }
       (OperationKind::ActionClient, OPCODE_ACTION_CANCEL) => {
-        if let Err(err) = backend.cancel_action(entity, opid, payload).await {
-          let reply = control::channel_error(channel_id, err.code, &err.message);
-          self.push_control(outcome, &reply);
+        // Ignore a cancel that races a terminal result or is already pending.
+        // A cancellation attempt must never fail another operation's promise.
+        let key = (channel_id, opid);
+        if self.pending_action_goals.contains(&key)
+          && self.pending_action_cancels.len() < MAX_PENDING_GOALS
+          && self.pending_action_cancels.insert(key)
+        {
+          outcome.action_work = Some(DeferredActionWork {
+            cancel: true,
+            channel_id,
+            entity,
+            operation_id: opid,
+            payload,
+          });
         }
       }
       (OperationKind::ActionServer, OPCODE_ACTION_FEEDBACK) => {
@@ -910,23 +929,60 @@ impl<'a> ConnState<'a> {
     self.push_app_frame(outcome, &header, Some(opid), request.payload());
   }
 
-  /// Frame an inbound action goal/cancel for an ActionServer channel.
+  fn finish_action_goal(
+    &mut self,
+    channel_id: u32,
+    opid: [u8; 16],
+    result: Result<Vec<u8>, BackendError>,
+    outcome: &mut Outcome,
+  ) {
+    self.pending_action_goals.remove(&(channel_id, opid));
+    let Some(runtime) = self.channels.get_mut(&channel_id) else {
+      return;
+    };
+    match result {
+      Ok(payload) => {
+        let header = FrameHeader {
+          version: 0,
+          opcode: OPCODE_ACTION_RESULT,
+          flags: FLAG_ROS_RELIABLE,
+          channel_id,
+          sequence: Self::next_op_seq_out(runtime, opid),
+          source_time_ns: 0,
+          priority: runtime.priority,
+          clock_id: 0,
+        };
+        self.push_app_frame(outcome, &header, Some(opid), &payload);
+      }
+      Err(err) => {
+        let reply = control::channel_error(channel_id, err.code, &err.message);
+        self.push_control(outcome, &reply);
+      }
+    }
+  }
+
+  /// Frame native action receive events for the appropriate browser channel.
   fn push_action_inbound(&mut self, outcome: &mut Outcome, inbound: ActionInbound) {
     let channel_id = inbound.channel_id();
     let (priority, opid, seq, opcode) = {
       let Some(runtime) = self.channels.get_mut(&channel_id) else {
         return;
       };
-      if runtime.kind != OperationKind::ActionServer {
-        return;
-      }
+      let opcode = match (&inbound, runtime.kind) {
+        (ActionInbound::Goal { .. }, OperationKind::ActionServer) => OPCODE_ACTION_GOAL,
+        (ActionInbound::Cancel { .. }, OperationKind::ActionServer) => OPCODE_ACTION_CANCEL,
+        (ActionInbound::Feedback { .. }, OperationKind::ActionClient) => OPCODE_ACTION_FEEDBACK,
+        (ActionInbound::Status { .. }, OperationKind::ActionClient) => OPCODE_ACTION_STATUS,
+        _ => return,
+      };
       let priority = runtime.priority;
       let opid = inbound.operation_id();
+      if opcode == OPCODE_ACTION_FEEDBACK
+        && !self.pending_action_goals.contains(&(channel_id, opid))
+      {
+        return;
+      }
       let seq = Self::next_op_seq_out(runtime, opid);
-      let opcode = match &inbound {
-        ActionInbound::Goal { .. } => OPCODE_ACTION_GOAL,
-        ActionInbound::Cancel { .. } => OPCODE_ACTION_CANCEL,
-      };
       (priority, opid, seq, opcode)
     };
     let header = FrameHeader {
@@ -1003,16 +1059,69 @@ pub(crate) async fn run_connection_until<T: Transport, B: RosBackend>(
   let mut write_queue =
     SampleWriteQueue::new(config.sample_queue_depth, config.sample_queue_max_bytes);
   let mut conn = ConnState::new(config, active);
+  let mut action_work = FuturesUnordered::new();
   loop {
     tokio::select! {
         () = &mut shutdown => break,
+        // Feed queued native events before delivering a terminal result.
+        Some(inbound) = action_rx.recv() => {
+            let mut outcome = Outcome::default();
+            conn.push_action_inbound(&mut outcome, inbound);
+            let mut send_failed = false;
+            for message in outcome.outbound {
+                if transport.send(message).await.is_err() {
+                    send_failed = true;
+                    break;
+                }
+            }
+            if outcome.close || send_failed {
+                break;
+            }
+        }
+        Some((channel_id, opid, cancel, result)) = action_work.next(), if !action_work.is_empty() => {
+            if cancel {
+                conn.pending_action_cancels.remove(&(channel_id, opid));
+                // The native GetResult_Response is the terminal signal. A
+                // rejected cancel must not produce a channel-wide failure.
+                continue;
+            }
+            let mut outcome = Outcome::default();
+            for _ in 0..depth {
+                let Ok(inbound) = action_rx.try_recv() else { break; };
+                conn.push_action_inbound(&mut outcome, inbound);
+                if outcome.close { break; }
+            }
+            if !outcome.close {
+                conn.finish_action_goal(channel_id, opid, result, &mut outcome);
+            }
+            let mut send_failed = false;
+            for message in outcome.outbound {
+                if transport.send(message).await.is_err() {
+                    send_failed = true;
+                    break;
+                }
+            }
+            if outcome.close || send_failed {
+                break;
+            }
+        }
         inbound = transport.recv() => {
             let Some(Ok(bytes)) = inbound else {
                 break;
             };
-            let outcome = conn
+            let mut outcome = conn
                 .handle_inbound(&bytes, backend, &sample_tx, &service_tx, &action_tx)
                 .await;
+            if let Some(work) = outcome.action_work.take() {
+                action_work.push(async move {
+                    let result = if work.cancel {
+                        backend.cancel_action(work.entity, work.operation_id, work.payload).await
+                    } else {
+                        backend.send_action_goal(work.entity, work.operation_id, work.payload).await
+                    };
+                    (work.channel_id, work.operation_id, work.cancel, result)
+                });
+            }
             let mut send_failed = false;
             for message in outcome.outbound {
                 if transport.send(message).await.is_err() {
@@ -1059,25 +1168,10 @@ pub(crate) async fn run_connection_until<T: Transport, B: RosBackend>(
                 break;
             }
         }
-        inbound = action_rx.recv() => {
-            let Some(inbound) = inbound else {
-                break;
-            };
-            let mut outcome = Outcome::default();
-            conn.push_action_inbound(&mut outcome, inbound);
-            let mut send_failed = false;
-            for message in outcome.outbound {
-                if transport.send(message).await.is_err() {
-                    send_failed = true;
-                    break;
-                }
-            }
-            if outcome.close || send_failed {
-                break;
-            }
-        }
+
     }
   }
+  drop(action_work);
   transport.close().await;
   conn.teardown(backend).await;
 }

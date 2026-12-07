@@ -6,7 +6,7 @@ import {
 } from "./interfaces.generated.ts";
 
 export type GeneratedSections = Readonly<Partial<Record<
-  "Request" | "Response", string
+  "Request" | "Response" | "Goal" | "Result" | "Feedback", string
 >>>;
 
 type GeneratedInterfaceCatalog = {
@@ -68,8 +68,10 @@ export function registerGeneratedInterfaces(catalog: GeneratedInterfaceCatalog):
         (operations.has(parent) && operations.get(parent) !== sections)) {
       throw new Error(`conflicting generated operation codec for ${parent}`);
     }
-    if (!parent.includes("/srv/") || !local.has(sections.Request ?? "") ||
-        !local.has(sections.Response ?? "")) {
+    const required = parent.includes("/srv/") ? ["Request", "Response"] as const
+      : parent.includes("/action/") ? ["Goal", "Result", "Feedback"] as const
+      : [];
+    if (!required.length || required.some((key) => !local.has(sections[key] ?? ""))) {
       throw new Error(`missing generated operation layout for ${parent}`);
     }
   }
@@ -96,7 +98,7 @@ export function createGeneratedValue(typeName: string): object | undefined {
   return catalog ? catalog.create(typeName) : createGenerated(typeName);
 }
 
-export function sectionsFor(typeName: string): (GeneratedSections & Partial<Record<"Goal" | "Result" | "Feedback", string>>) | undefined {
+export function sectionsFor(typeName: string): (GeneratedSections) | undefined {
   return operations.get(typeName)
     ?? (Object.hasOwn(GENERATED_OP_TYPES, typeName) ? GENERATED_OP_TYPES[typeName] : undefined);
 }

@@ -5,8 +5,8 @@ import path from "node:path";
 
 const url = new URL(process.argv[2] ?? "http://127.0.0.1:4173/");
 const customInterfaces = process.argv[3] === "--custom-interfaces";
-const expectedValue = customInterfaces ? "topic-service" : "jazzy-monitor-ready";
-const minSamples = 2;
+const expectedValue = customInterfaces ? "topic-service-action-cancel" : "jazzy-monitor-ready";
+const minSamples = customInterfaces ? 4 : 2;
 if (!["127.0.0.1", "localhost"].includes(url.hostname)) {
   throw new Error("status-monitor smoke only accepts a loopback URL");
 }

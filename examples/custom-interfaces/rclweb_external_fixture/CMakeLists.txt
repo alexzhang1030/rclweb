@@ -7,6 +7,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/Reading.msg"
   "msg/Envelope.msg"
   "srv/Scale.srv"
+  "action/Watch.action"
   DEPENDENCIES action_msgs
 )
 ament_export_dependencies(rosidl_default_runtime)
