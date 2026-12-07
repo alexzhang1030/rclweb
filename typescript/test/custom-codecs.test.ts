@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { decodeGeneratedCdr, encodeCatalogCdr } from "../src/cdr-le.ts";
+import { decodeGeneratedCdr, decodeNativeActionResult, encodeCatalogCdr } from "../src/cdr-le.ts";
 import { createGeneratedValue, registerGeneratedInterfaces } from "../src/generated-codecs.ts";
 import { decodeOpPayload, encodeOpPayload } from "../src/generated-value.ts";
 import type { GeneratedLayoutField } from "../src/interfaces.generated.ts";
@@ -99,4 +99,30 @@ test("missing recursive dependencies reject the entire codec registration", () =
     create: () => ({}),
   })).toThrow("missing generated dependency");
   expect(createGeneratedValue(orphan)).toBeUndefined();
+});
+
+
+test("native action result preserves alignment and terminal status", () => {
+  const typeName = "external_fixture/action/Measure_Result";
+  class Result {
+    static readonly typeName = typeName;
+    distance = 0;
+  }
+  registerGeneratedInterfaces({
+    layouts: { [typeName]: [{ name: "distance", kind: "prim", prim: "float64", array: scalar }] },
+    topics: new Set(), operations: {},
+    create: () => new Result(),
+  });
+  const response = new Uint8Array(20);
+  response[1] = 1;
+  response[4] = 4; // succeeded
+  new DataView(response.buffer).setFloat64(12, 7.75, true);
+  const result = decodeNativeActionResult(typeName, response) as Result;
+  expect(result).toBeInstanceOf(Result);
+  expect(result.distance).toBe(7.75);
+  expect(() => decodeNativeActionResult(typeName, response.subarray(0, 19))).toThrow();
+  response[4] = 5;
+  expect(() => decodeNativeActionResult(typeName, response)).toThrow("goal canceled");
+  response[4] = 6;
+  expect(() => decodeNativeActionResult(typeName, response)).toThrow("goal aborted");
 });

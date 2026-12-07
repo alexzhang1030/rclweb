@@ -97,6 +97,8 @@ impl ServiceRequest {
 pub enum ActionInbound {
   Goal { channel_id: u32, operation_id: [u8; 16], frame_buf: Vec<u8> },
   Cancel { channel_id: u32, operation_id: [u8; 16], frame_buf: Vec<u8> },
+  Feedback { channel_id: u32, operation_id: [u8; 16], frame_buf: Vec<u8> },
+  Status { channel_id: u32, frame_buf: Vec<u8> },
 }
 
 impl ActionInbound {
@@ -110,6 +112,16 @@ impl ActionInbound {
     Self::Cancel { channel_id, operation_id, frame_buf: Self::prefixed(payload) }
   }
 
+  #[must_use]
+  pub fn from_feedback_payload(channel_id: u32, operation_id: [u8; 16], payload: &[u8]) -> Self {
+    Self::Feedback { channel_id, operation_id, frame_buf: Self::prefixed(payload) }
+  }
+
+  #[must_use]
+  pub fn from_status_payload(channel_id: u32, payload: &[u8]) -> Self {
+    Self::Status { channel_id, frame_buf: Self::prefixed(payload) }
+  }
+
   fn prefixed(payload: &[u8]) -> Vec<u8> {
     let mut frame_buf = vec![0u8; SAMPLE_HEADER_PREFIX + payload.len()];
     frame_buf[SAMPLE_HEADER_PREFIX..].copy_from_slice(payload);
@@ -119,21 +131,30 @@ impl ActionInbound {
   #[must_use]
   pub fn channel_id(&self) -> u32 {
     match self {
-      Self::Goal { channel_id, .. } | Self::Cancel { channel_id, .. } => *channel_id,
+      Self::Goal { channel_id, .. }
+      | Self::Cancel { channel_id, .. }
+      | Self::Feedback { channel_id, .. }
+      | Self::Status { channel_id, .. } => *channel_id,
     }
   }
 
   #[must_use]
   pub fn operation_id(&self) -> [u8; 16] {
     match self {
-      Self::Goal { operation_id, .. } | Self::Cancel { operation_id, .. } => *operation_id,
+      Self::Goal { operation_id, .. }
+      | Self::Cancel { operation_id, .. }
+      | Self::Feedback { operation_id, .. } => *operation_id,
+      Self::Status { .. } => [0; 16],
     }
   }
 
   #[must_use]
   pub fn frame_buf(&self) -> &[u8] {
     match self {
-      Self::Goal { frame_buf, .. } | Self::Cancel { frame_buf, .. } => frame_buf,
+      Self::Goal { frame_buf, .. }
+      | Self::Cancel { frame_buf, .. }
+      | Self::Feedback { frame_buf, .. }
+      | Self::Status { frame_buf, .. } => frame_buf,
     }
   }
 
@@ -278,6 +299,16 @@ pub trait RosBackend: Send + Sync + 'static {
     &self,
     spec: &ChannelSpec,
   ) -> impl Future<Output = Result<EntityId, BackendError>> + Send;
+
+  /// Native feedback/status stream. Third-party backends can keep the existing
+  /// action client implementation if they do not produce progress events.
+  fn create_action_client_with_events(
+    &self,
+    spec: &ChannelSpec,
+    _sink: mpsc::Sender<ActionInbound>,
+  ) -> impl Future<Output = Result<EntityId, BackendError>> + Send {
+    self.create_action_client(spec)
+  }
 
   /// Opaque action server; inbound goals/cancels are pushed to `sink`.
   fn create_action_server(

@@ -107,6 +107,8 @@ functions=(
   rcl_action_client_fini
   rcl_action_server_is_available
   rcl_action_send_goal_request
+  rcl_action_take_feedback
+  rcl_action_take_status
   rcl_action_take_goal_response
   rcl_action_send_result_request
   rcl_action_take_result_response

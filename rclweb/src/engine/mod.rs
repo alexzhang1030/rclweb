@@ -92,8 +92,6 @@ struct ActiveService {
   type_name: String,
   #[allow(dead_code)]
   client: bool,
-  /// Next channel-wide outbound sequence.
-  next_seq: u64,
   /// Per-operation outbound sequence keyed by `operation_id`.
   seq_out: HashMap<[u8; 16], u64>,
 }
@@ -105,7 +103,6 @@ struct ActiveAction {
   type_name: String,
   #[allow(dead_code)]
   client: bool,
-  next_seq: u64,
   seq_out: HashMap<[u8; 16], u64>,
 }
 
@@ -761,16 +758,10 @@ impl ClientEngine {
     reliable: bool,
     outcome: &mut PollOutcome,
   ) {
-    let sequence = if let Some(svc) = self.active_services.get_mut(&channel_id) {
-      let seq = svc.next_seq;
-      svc.next_seq = svc.next_seq.saturating_add(1);
-      svc.seq_out.insert(*operation_id, seq);
-      seq
-    } else if let Some(act) = self.active_actions.get_mut(&channel_id) {
-      let seq = act.next_seq;
-      act.next_seq = act.next_seq.saturating_add(1);
-      act.seq_out.insert(*operation_id, seq);
-      seq
+    let sequence = if let Some(svc) = self.active_services.get(&channel_id) {
+      svc.seq_out.get(operation_id).copied().unwrap_or(0)
+    } else if let Some(act) = self.active_actions.get(&channel_id) {
+      act.seq_out.get(operation_id).copied().unwrap_or(0)
     } else {
       let pending = self.pending_opens.get(&channel_id).map(|p| p.kind);
       match pending {
@@ -838,6 +829,12 @@ impl ClientEngine {
         message: "service_action_frame_record_failed".to_owned(),
       });
       return;
+    }
+    let next_sequence = sequence.saturating_add(1);
+    if let Some(svc) = self.active_services.get_mut(&channel_id) {
+      svc.seq_out.insert(*operation_id, next_sequence);
+    } else if let Some(act) = self.active_actions.get_mut(&channel_id) {
+      act.seq_out.insert(*operation_id, next_sequence);
     }
     self.push_outbound(bytes, outcome);
   }
@@ -1012,13 +1009,7 @@ impl ClientEngine {
               });
               self.active_services.insert(
                 channel_id,
-                ActiveService {
-                  name: topic,
-                  type_name,
-                  client,
-                  next_seq: 0,
-                  seq_out: HashMap::new(),
-                },
+                ActiveService { name: topic, type_name, client, seq_out: HashMap::new() },
               );
             }
             PendingKind::ActionClient | PendingKind::ActionServer => {
@@ -1031,13 +1022,7 @@ impl ClientEngine {
               });
               self.active_actions.insert(
                 channel_id,
-                ActiveAction {
-                  name: topic,
-                  type_name,
-                  client,
-                  next_seq: 0,
-                  seq_out: HashMap::new(),
-                },
+                ActiveAction { name: topic, type_name, client, seq_out: HashMap::new() },
               );
             }
           }

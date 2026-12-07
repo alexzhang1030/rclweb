@@ -693,7 +693,7 @@ fn generated_action_goal_encodes_host_value_to_cdr() {
   let sent = engine.poll(vec![HostEvent::Command(AppCommand::SendActionGoal {
     channel_id: 8,
     operation_id: opid,
-    goal,
+    goal: goal.clone(),
   })]);
   assert_eq!(sent.outbound.len(), 1);
   let frame = parse_frame(&sent.outbound[0].bytes, None).expect("goal frame");
@@ -703,6 +703,18 @@ fn generated_action_goal_encodes_host_value_to_cdr() {
   };
   let round = decode_generated_cdr(MEASURE_SEQUENCE_GOAL_TYPE_NAME, payload).expect("outbound");
   assert_eq!(round, GeneratedMessage::MeasureSequenceGoal(original));
+  assert_eq!(frame.sequence, 0);
+  let other_goal = engine.poll(vec![HostEvent::Command(AppCommand::SendActionGoal {
+    channel_id: 8,
+    operation_id: [0x44; 16],
+    goal,
+  })]);
+  let cancel = engine
+    .poll(vec![HostEvent::Command(AppCommand::CancelAction { channel_id: 8, operation_id: opid })]);
+  let other_frame = parse_frame(&other_goal.outbound[0].bytes, None).expect("second goal frame");
+  let cancel_frame = parse_frame(&cancel.outbound[0].bytes, None).expect("cancel frame");
+  assert_eq!(other_frame.sequence, 0, "a new goal starts at zero on the same channel");
+  assert_eq!(cancel_frame.sequence, 1, "cancel continues only the selected goal stream");
   let _ = ctrl_seq;
 }
 

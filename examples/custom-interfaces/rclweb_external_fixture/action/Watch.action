@@ -1,0 +1,7 @@
+Envelope input
+---
+Envelope output
+int32 ticks
+---
+Envelope current
+uint32 tick

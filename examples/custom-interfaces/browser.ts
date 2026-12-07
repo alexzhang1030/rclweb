@@ -54,8 +54,50 @@ async function main() {
   if (!(response instanceof types.srv.Scale.Response) || !response.accepted) throw new Error("custom service rejected");
   assertMessage(response.output, "native-service", 21);
 
-  resultText.textContent = "topic-service";
-  count.textContent = "2";
+  const action = node.createActionClient(types.action.Watch, "/rclweb_external/watch");
+  if (!await action.waitForAction()) throw new Error("custom action did not open");
+  const cancelFeedback = signal<Uint8Array>();
+  const keepFeedback = signal<Uint8Array>();
+  action.onFeedback((feedback, opid) => {
+    const target = feedback.tick === 1 ? cancelFeedback : keepFeedback;
+    try {
+      if (!(feedback instanceof types.action.Watch.Feedback)) throw new Error("untyped native feedback");
+      assertMessage(feedback.current, "native-feedback");
+      target.resolve(opid);
+    } catch (error) { target.reject(error); }
+  });
+  const cancellable = new types.action.Watch.Goal();
+  cancellable.input = message("browser-cancel");
+  const keep = new types.action.Watch.Goal();
+  keep.input = message("browser-keep");
+  const selected = action.sendGoal(cancellable);
+  const sibling = action.sendGoal(keep);
+  const canceled = selected.result.then(
+    () => { throw new Error("the selected goal should not succeed"); },
+    (error) => {
+      if (!(error instanceof Error) || error.message !== "ROS action goal canceled") throw error;
+    },
+  );
+  let siblingFinished = false;
+  const finished = sibling.result.then((result) => {
+    siblingFinished = true;
+    if (!(result instanceof types.action.Watch.Result) || result.ticks !== 2) throw new Error("untyped native result");
+    assertMessage(result.output, "native-result");
+  });
+  void canceled.catch(() => {}); // awaited below after in-flight feedback
+  void finished.catch(() => {});
+  await expectAsync(Promise.all([cancelFeedback.promise, keepFeedback.promise]), "feedback from both active goals");
+  const [selectedId, siblingId] = await Promise.all([selected.operationId, sibling.operationId]);
+  if (String(await cancelFeedback.promise) !== String(selectedId)
+      || String(await keepFeedback.promise) !== String(siblingId)
+      || String(selectedId) === String(siblingId) || siblingFinished) {
+    throw new Error("feedback is not correlated with each in-flight goal");
+  }
+  action.cancel(selectedId);
+  await expectAsync(Promise.all([canceled, finished]), "selected cancel and independent sibling result");
+
+  resultText.textContent = "topic-service-action-cancel";
+  count.textContent = "4";
   state.dataset.state = "receiving";
   await shutdown();
 }

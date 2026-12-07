@@ -1,7 +1,12 @@
 """A ROS node built against the external package, not the gateway SDK."""
 
+import time
+
 import rclpy
+from rclpy.action import ActionServer, CancelResponse
+from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
+from rclweb_external_fixture.action import Watch
 from rclweb_external_fixture.msg import Envelope
 from rclweb_external_fixture.srv import Scale
 
@@ -32,14 +37,51 @@ def main():
         response.output.reading.label = "native-service"
         return response
 
+    def watch(goal):
+        incoming = goal.request.input
+        mode = incoming.reading.label
+        result = Watch.Result()
+        if mode not in ("browser-cancel", "browser-keep") or not valid(incoming, mode):
+            goal.abort()
+            return result
+        feedback = Watch.Feedback()
+        feedback.current = incoming
+        feedback.current.reading.label = "native-feedback"
+        feedback.tick = 1 if mode == "browser-cancel" else 2
+
+        # Both goals stay active while Chromium observes distinct feedback.
+        for _ in range(100 if mode == "browser-cancel" else 16):
+            goal.publish_feedback(feedback)
+            if goal.is_cancel_requested:
+                goal.canceled()
+                result.output = incoming
+                result.output.reading.label = "native-cancelled"
+                result.ticks = feedback.tick
+                return result
+            time.sleep(0.08)
+
+        if mode == "browser-cancel":
+            goal.abort()
+        else:
+            goal.succeed()
+        result.output = incoming
+        result.output.reading.label = "native-result"
+        result.ticks = feedback.tick
+        return result
+
     node.create_subscription(Envelope, "/rclweb_external/input", echo, 10)
     node.create_service(Scale, "/rclweb_external/scale", scale)
+    action = ActionServer(
+        node, Watch, "/rclweb_external/watch", execute_callback=watch,
+        cancel_callback=lambda _: CancelResponse.ACCEPT, callback_group=ReentrantCallbackGroup(),
+    )
     executor = MultiThreadedExecutor(num_threads=4)
     executor.add_node(node)
     print("external ROS peer ready", flush=True)
     try:
         executor.spin()
     finally:
+        action.destroy()
         node.destroy_node()
         rclpy.try_shutdown()
 

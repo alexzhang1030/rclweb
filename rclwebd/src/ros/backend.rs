@@ -6,7 +6,7 @@ use super::rcl::{
   ActionClient, ActionServer, Attachment, GuardCondition, GuardTrigger, SerializedClient,
   SerializedPublisher, SerializedService, SerializedSubscription, TakeBuffer, WaitSet,
 };
-use super::typesupport::{self, ActionTypeSupport, ServiceTypeSupport};
+use super::typesupport::{self, ActionTypeSupport, MessageTypeSupport, ServiceTypeSupport};
 use crate::adapter::{AdapterProbe, QueueLimits};
 use crate::backend::{
   ActionInbound, BackendError, ChannelSpec, EntityId, GraphEndpointInfo, GraphNodeInfo, GraphView,
@@ -17,12 +17,15 @@ use bytes::Bytes;
 use std::collections::HashMap;
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
 const WAIT_TIMEOUT_NS: i64 = 100_000_000; // 100ms safety wakeup
 const SERVICE_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const ACTION_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const ACTIVE_ACTION_POLL_NS: i64 = 10_000_000;
+const MAX_ACTION_QUEUE: usize = 64;
+const ACTION_PUMP_BATCH: usize = 16;
 
 /// Topic or service name → type names, as returned by graph queries.
 pub type GraphTopics = Vec<(String, Vec<String>)>;
@@ -66,6 +69,7 @@ enum Command {
   },
   CreateActionClient {
     spec: ChannelSpec,
+    events: Option<mpsc::Sender<ActionInbound>>,
     reply: oneshot::Sender<Result<EntityId, BackendError>>,
   },
   SendActionGoal {
@@ -241,7 +245,17 @@ impl RosBackend for RclBackend {
 
   async fn create_action_client(&self, spec: &ChannelSpec) -> Result<EntityId, BackendError> {
     let (reply, rx) = oneshot::channel();
-    self.send(Command::CreateActionClient { spec: spec.clone(), reply })?;
+    self.send(Command::CreateActionClient { spec: spec.clone(), events: None, reply })?;
+    Self::await_reply(rx).await?
+  }
+
+  async fn create_action_client_with_events(
+    &self,
+    spec: &ChannelSpec,
+    events: mpsc::Sender<ActionInbound>,
+  ) -> Result<EntityId, BackendError> {
+    let (reply, rx) = oneshot::channel();
+    self.send(Command::CreateActionClient { spec: spec.clone(), events: Some(events), reply })?;
     Self::await_reply(rx).await?
   }
 
@@ -349,9 +363,186 @@ struct ServiceEntry {
   next_opid: u64,
 }
 
+type ActionReply = oneshot::Sender<Result<Vec<u8>, BackendError>>;
+
+enum GoalStage {
+  Discovering(Bytes),
+  WaitingAck(i64),
+  WaitingResult(i64),
+}
+
+struct PendingGoal {
+  stage: GoalStage,
+  deadline: Instant,
+  reply: ActionReply,
+  early_cancel: Option<ActionReply>,
+}
+
+struct PendingCancel {
+  deadline: Instant,
+  reply: ActionReply,
+}
+
 struct ActionClientEntry {
+  channel_id: u32,
   client: ActionClient,
   action_ts: ActionTypeSupport,
+  status_ts: Option<MessageTypeSupport>,
+  events: Option<mpsc::Sender<ActionInbound>>,
+  goals: HashMap<[u8; 16], PendingGoal>,
+  cancellations: HashMap<i64, PendingCancel>,
+}
+
+impl ActionClientEntry {
+  fn start_goal(&mut self, id: [u8; 16], request: Bytes, reply: ActionReply) {
+    if self.goals.len() >= MAX_ACTION_QUEUE || self.goals.contains_key(&id) {
+      let _ = reply.send(Err(BackendError::new(13, "native_action_goal_pending_limit")));
+      return;
+    }
+    self.goals.insert(
+      id,
+      PendingGoal {
+        stage: GoalStage::Discovering(request),
+        deadline: Instant::now() + ACTION_CALL_TIMEOUT,
+        reply,
+        early_cancel: None,
+      },
+    );
+  }
+
+  fn start_cancel(&mut self, id: [u8; 16], reply: ActionReply) {
+    // Also permit direct raw backend callers to send a targeted cancel even
+    // when a goal has already completed (native server decides acceptance).
+    if let Some(goal) = self.goals.get_mut(&id)
+      && matches!(goal.stage, GoalStage::Discovering(_) | GoalStage::WaitingAck(_))
+    {
+      if goal.early_cancel.is_some() {
+        let _ = reply.send(Err(BackendError::new(13, "native_action_cancel_already_pending")));
+      } else {
+        goal.early_cancel = Some(reply);
+      }
+      return;
+    }
+    let result = if id == [0; 16] || self.cancellations.len() >= MAX_ACTION_QUEUE {
+      Err(BackendError::new(13, "native_action_cancel_pending_limit"))
+    } else {
+      self.client.begin_cancel(&self.action_ts, id).map_err(map_rcl_error)
+    };
+    match result {
+      Ok(seq) => {
+        self
+          .cancellations
+          .insert(seq, PendingCancel { deadline: Instant::now() + ACTION_CALL_TIMEOUT, reply });
+      }
+      Err(error) => {
+        let _ = reply.send(Err(error));
+      }
+    }
+  }
+
+  fn pump(&mut self, attachment: &mut Attachment) -> Result<(), BackendError> {
+    let now = Instant::now();
+    self.goals.retain(|_, goal| !goal.reply.is_closed() && goal.deadline > now);
+    self.cancellations.retain(|_, cancel| !cancel.reply.is_closed() && cancel.deadline > now);
+
+    if self.goals.values().any(|goal| matches!(goal.stage, GoalStage::Discovering(_)))
+      && self.client.server_available(attachment).map_err(map_rcl_error)?
+    {
+      let mut failed = Vec::new();
+      for (&id, goal) in &mut self.goals {
+        if let GoalStage::Discovering(request) = &goal.stage {
+          match self.client.begin_goal(&self.action_ts, id, request).map_err(map_rcl_error) {
+            Ok(seq) => goal.stage = GoalStage::WaitingAck(seq),
+            Err(error) => failed.push((id, error)),
+          }
+        }
+      }
+      for (id, error) in failed {
+        if let Some(goal) = self.goals.remove(&id) {
+          let _ = goal.reply.send(Err(error));
+        }
+      }
+    }
+
+    for _ in 0..ACTION_PUMP_BATCH {
+      let Some((seq, accepted)) =
+        self.client.take_goal_ack(&self.action_ts).map_err(map_rcl_error)?
+      else {
+        break;
+      };
+      let Some(id) = self.goals.iter().find_map(|(&id, goal)| {
+        matches!(goal.stage, GoalStage::WaitingAck(s) if s == seq).then_some(id)
+      }) else {
+        continue;
+      };
+      let mut goal = self.goals.remove(&id).expect("goal selected above");
+      if accepted {
+        match self.client.begin_result(&self.action_ts, id).map_err(map_rcl_error) {
+          Ok(result_seq) => {
+            let early = goal.early_cancel.take();
+            goal.stage = GoalStage::WaitingResult(result_seq);
+            self.goals.insert(id, goal);
+            if let Some(reply) = early {
+              self.start_cancel(id, reply);
+            }
+          }
+          Err(error) => {
+            let _ = goal.reply.send(Err(error));
+          }
+        }
+      } else {
+        let _ = goal.reply.send(Err(BackendError::new(13, "native_action_goal_rejected")));
+      }
+    }
+
+    // Drain feedback before terminal results. Only this client's active goal
+    // UUIDs can cross a session boundary, even though ROS feedback is broadcast.
+    if let Some(events) = &self.events {
+      for _ in 0..ACTION_PUMP_BATCH {
+        let Some((id, payload)) =
+          self.client.take_feedback(&self.action_ts).map_err(map_rcl_error)?
+        else {
+          break;
+        };
+        if self.goals.contains_key(&id) {
+          let _ =
+            events.try_send(ActionInbound::from_feedback_payload(self.channel_id, id, &payload));
+        }
+      }
+      if let Some(ts) = self.status_ts {
+        for _ in 0..ACTION_PUMP_BATCH {
+          let Some(payload) = self.client.take_status(ts).map_err(map_rcl_error)? else {
+            break;
+          };
+          // Standard ROS status is channel-wide and carries its own goal UUIDs.
+          let _ = events.try_send(ActionInbound::from_status_payload(self.channel_id, &payload));
+        }
+      }
+    }
+    for _ in 0..ACTION_PUMP_BATCH {
+      let Some((seq, body)) = self.client.take_result(&self.action_ts).map_err(map_rcl_error)?
+      else {
+        break;
+      };
+      if let Some(id) = self.goals.iter().find_map(|(&id, goal)| {
+        matches!(goal.stage, GoalStage::WaitingResult(s) if s == seq).then_some(id)
+      }) && let Some(goal) = self.goals.remove(&id)
+      {
+        let _ = goal.reply.send(Ok(body));
+      }
+    }
+    for _ in 0..ACTION_PUMP_BATCH {
+      let Some((seq, body)) =
+        self.client.take_cancel_result(&self.action_ts).map_err(map_rcl_error)?
+      else {
+        break;
+      };
+      if let Some(cancel) = self.cancellations.remove(&seq) {
+        let _ = cancel.reply.send(Ok(body));
+      }
+    }
+    Ok(())
+  }
 }
 
 /// Goal handle is owned by the rcl action server until `fini`.
@@ -529,19 +720,25 @@ impl Worker {
         let result = self.send_service_response(entity, operation_id, &response);
         let _ = reply.send(result);
       }
-      Command::CreateActionClient { spec, reply } => {
-        let _ = reply.send(self.create_action_client(&spec));
+      Command::CreateActionClient { spec, events, reply } => {
+        let _ = reply.send(self.create_action_client(&spec, events));
       }
       Command::CreateActionServer { spec, sink, reply } => {
         let _ = reply.send(self.create_action_server(&spec, sink));
       }
       Command::SendActionGoal { entity, operation_id, request, reply } => {
-        let result = self.send_action_goal(commands, entity, operation_id, &request);
-        let _ = reply.send(result);
+        if let Some(entry) = self.action_clients.get_mut(&entity) {
+          entry.start_goal(operation_id, request, reply);
+        } else {
+          let _ = reply.send(Err(BackendError::new(13, "unknown action client entity")));
+        }
       }
       Command::CancelAction { entity, operation_id, request: _, reply } => {
-        let result = self.cancel_action(entity, operation_id);
-        let _ = reply.send(result);
+        if let Some(entry) = self.action_clients.get_mut(&entity) {
+          entry.start_cancel(operation_id, reply);
+        } else {
+          let _ = reply.send(Err(BackendError::new(13, "unknown action client entity")));
+        }
       }
       Command::SendActionFeedback { entity, operation_id, payload, reply } => {
         let result = self.send_action_feedback(entity, operation_id, &payload);
@@ -691,14 +888,32 @@ impl Worker {
     Ok(entity)
   }
 
-  fn create_action_client(&mut self, spec: &ChannelSpec) -> Result<EntityId, BackendError> {
+  fn create_action_client(
+    &mut self,
+    spec: &ChannelSpec,
+    events: Option<mpsc::Sender<ActionInbound>>,
+  ) -> Result<EntityId, BackendError> {
     let Some(action_ts) = typesupport::action_type_support(&spec.type_name) else {
       return Err(BackendError::new(10, format!("no dynamic typesupport for {}", spec.type_name)));
     };
     let client = ActionClient::create(&mut self.attachment, &spec.topic, action_ts, &spec.qos)
       .map_err(map_rcl_error)?;
     let entity = self.allocate();
-    self.action_clients.insert(entity, ActionClientEntry { client, action_ts });
+    let status_ts = events
+      .as_ref()
+      .and_then(|_| typesupport::message_type_support("action_msgs/msg/GoalStatusArray"));
+    self.action_clients.insert(
+      entity,
+      ActionClientEntry {
+        channel_id: spec.channel_id,
+        client,
+        action_ts,
+        status_ts,
+        events,
+        goals: HashMap::new(),
+        cancellations: HashMap::new(),
+      },
+    );
     Ok(entity)
   }
 
@@ -751,7 +966,10 @@ impl Worker {
         SERVICE_CALL_TIMEOUT,
         || {
           self.drain_commands(commands);
-          self.pump_all_services_and_subscriptions().map_err(map_pump_error)
+          self.pump_all_services_and_subscriptions().map_err(map_pump_error)?;
+          self.pump_action_servers().map_err(map_pump_error)?;
+          self.pump_action_clients();
+          Ok(())
         },
       )
       .map_err(map_rcl_error);
@@ -774,61 +992,6 @@ impl Worker {
       .remove(&operation_id)
       .ok_or_else(|| BackendError::new(13, "unknown service operation_id"))?;
     entry.service.send_response(entry.service_ts.response, header, response).map_err(map_rcl_error)
-  }
-
-  fn send_action_goal(
-    &mut self,
-    commands: &std::sync::mpsc::Receiver<Command>,
-    entity: EntityId,
-    operation_id: [u8; 16],
-    goal_cdr: &[u8],
-  ) -> Result<Vec<u8>, BackendError> {
-    let mut entry = self
-      .action_clients
-      .remove(&entity)
-      .ok_or_else(|| BackendError::new(13, "unknown action client entity"))?;
-    let action_ts = entry.action_ts;
-    let context = self.attachment.context_ptr();
-    let guard = self.guard.raw();
-    let result = entry
-      .client
-      .send_goal_result_with_pump(
-        context,
-        guard,
-        &action_ts,
-        operation_id,
-        goal_cdr,
-        ACTION_CALL_TIMEOUT,
-        || {
-          self.drain_commands(commands);
-          self.pump_all_services_and_subscriptions().map_err(map_pump_error)?;
-          self.pump_action_servers().map_err(map_pump_error)
-        },
-      )
-      .map_err(map_rcl_error);
-    self.action_clients.insert(entity, entry);
-    result
-  }
-
-  fn cancel_action(
-    &mut self,
-    entity: EntityId,
-    operation_id: [u8; 16],
-  ) -> Result<Vec<u8>, BackendError> {
-    let entry = self
-      .action_clients
-      .get_mut(&entity)
-      .ok_or_else(|| BackendError::new(13, "unknown action client entity"))?;
-    entry
-      .client
-      .cancel_goal(
-        self.attachment.context_ptr(),
-        self.guard.raw(),
-        &entry.action_ts,
-        operation_id,
-        ACTION_CALL_TIMEOUT,
-      )
-      .map_err(map_rcl_error)
   }
 
   fn send_action_feedback(
@@ -1085,6 +1248,19 @@ impl Worker {
     }
   }
 
+  fn pump_action_clients(&mut self) {
+    for entry in self.action_clients.values_mut() {
+      if let Err(error) = entry.pump(&mut self.attachment) {
+        for (_, goal) in entry.goals.drain() {
+          let _ = goal.reply.send(Err(error.clone()));
+        }
+        for (_, cancel) in entry.cancellations.drain() {
+          let _ = cancel.reply.send(Err(error.clone()));
+        }
+      }
+    }
+  }
+
   fn wait_and_pump(&mut self) -> Result<(), BackendError> {
     self.resize_wait_set_if_needed()?;
     let sub_handles: Vec<&SerializedSubscription> =
@@ -1092,16 +1268,18 @@ impl Worker {
     let svc_entities: Vec<EntityId> = self.services.keys().copied().collect();
     let svc_handles: Vec<&SerializedService> =
       svc_entities.iter().map(|id| &self.services[id].service).collect();
-    let ready = self
-      .wait_set
-      .wait(&sub_handles, &svc_handles, &self.guard, WAIT_TIMEOUT_NS)
-      .map_err(map_rcl_error)?;
+    let active =
+      self.action_clients.values().any(|c| !c.goals.is_empty() || !c.cancellations.is_empty());
+    let wait = if active { ACTIVE_ACTION_POLL_NS } else { WAIT_TIMEOUT_NS };
+    let ready =
+      self.wait_set.wait(&sub_handles, &svc_handles, &self.guard, wait).map_err(map_rcl_error)?;
     drop(sub_handles);
     drop(svc_handles);
 
     self.pump_ready_subscriptions(&ready.subscriptions);
     self.pump_ready_services(&svc_entities, &ready.services);
     self.pump_action_servers()?;
+    self.pump_action_clients();
     Ok(())
   }
 

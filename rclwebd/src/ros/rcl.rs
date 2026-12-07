@@ -605,7 +605,9 @@ impl SerializedService {
   }
 }
 
-/// Action client for call-style goal→result (and cancel) round-trips.
+type ActionFeedback = ([u8; 16], Vec<u8>);
+
+/// Serialized I/O for concurrent native action operations.
 pub struct ActionClient {
   client: Box<b::rcl_action_client_t>,
 }
@@ -647,262 +649,155 @@ impl ActionClient {
     self.client.as_ref()
   }
 
-  /// Send goal, wait for acceptance, fetch result; returns GetResult_Response CDR.
-  #[allow(dead_code)]
-  pub fn send_goal_result(
-    &mut self,
-    context: *mut b::rcl_context_t,
-    guard: *const b::rcl_guard_condition_t,
-    action_ts: &ActionTypeSupport,
-    operation_id: [u8; 16],
-    goal_cdr: &[u8],
-    timeout: Duration,
-  ) -> Result<Vec<u8>, RclError> {
-    self.send_goal_result_with_pump(
-      context,
-      guard,
-      action_ts,
-      operation_id,
-      goal_cdr,
-      timeout,
-      || Ok(()),
-    )
+  pub fn server_available(&self, attachment: &mut Attachment) -> Result<bool, RclError> {
+    let mut available = false;
+    unsafe {
+      check(
+        b::rcl_action_server_is_available(attachment.node_ptr(), self.raw(), &mut available),
+        "rcl_action_server_is_available",
+      )?;
+    }
+    Ok(available)
   }
 
-  /// As [`Self::send_goal_result`], interleaving `pump` so a same-thread
-  /// action server can accept the goal and supply the result.
-  #[allow(clippy::too_many_arguments)]
-  pub fn send_goal_result_with_pump<F>(
-    &mut self,
-    context: *mut b::rcl_context_t,
-    guard: *const b::rcl_guard_condition_t,
-    action_ts: &ActionTypeSupport,
-    operation_id: [u8; 16],
-    goal_cdr: &[u8],
-    timeout: Duration,
-    mut pump: F,
-  ) -> Result<Vec<u8>, RclError>
-  where
-    F: FnMut() -> Result<(), RclError>,
-  {
-    let send_goal_req = allocate_message(action_ts.send_goal_request)?;
-    let send_goal_resp = allocate_message(action_ts.send_goal_response)?;
-    let get_result_req = allocate_message(action_ts.get_result_request)?;
-    let get_result_resp = allocate_message(action_ts.get_result_response)?;
-
-    let result = (|| {
-      // SAFETY: goal_id is the first 16 bytes of SendGoal_Request.
+  /// Send only, keeping the sequence number to correlate the asynchronous response.
+  pub fn begin_goal(
+    &self,
+    ts: &ActionTypeSupport,
+    id: [u8; 16],
+    cdr: &[u8],
+  ) -> Result<i64, RclError> {
+    Self::with_message(ts.send_goal_request, |request| {
+      // SAFETY: generated SendGoal_Request prefix is the fixed UUID. The
+      // goal starts after 16 bytes, aligned for every supported ROS field.
       unsafe {
-        std::ptr::copy_nonoverlapping(operation_id.as_ptr(), send_goal_req as *mut u8, 16);
+        std::ptr::copy_nonoverlapping(id.as_ptr(), request.cast::<u8>(), id.len());
+        deserialize_into(ts.goal, cdr, request.add(id.len()))?;
       }
-      deserialize_into(action_ts.goal, goal_cdr, unsafe { send_goal_req.add(16) as *mut c_void })?;
-
-      let mut seq = 0i64;
+      let mut seq = 0;
       unsafe {
         check(
-          b::rcl_action_send_goal_request(self.client.as_ref(), send_goal_req, &mut seq),
+          b::rcl_action_send_goal_request(self.raw(), request, &mut seq),
           "rcl_action_send_goal_request",
         )?;
       }
+      Ok(seq)
+    })
+  }
 
-      self.wait_and_take_goal_response(context, guard, send_goal_resp, timeout, &mut pump)?;
-
-      let accepted = unsafe { *(send_goal_resp as *const bool) };
-      if !accepted {
-        return Err(RclError {
-          ret: b::RCL_RET_ACTION_GOAL_REJECTED as b::rcl_ret_t,
-          message: "action goal rejected".to_owned(),
-        });
-      }
-
+  pub fn begin_result(&self, ts: &ActionTypeSupport, id: [u8; 16]) -> Result<i64, RclError> {
+    Self::with_message(ts.get_result_request, |request| {
+      let mut seq = 0;
       unsafe {
-        std::ptr::copy_nonoverlapping(operation_id.as_ptr(), get_result_req as *mut u8, 16);
-      }
-      let mut result_seq = 0i64;
-      unsafe {
+        std::ptr::copy_nonoverlapping(id.as_ptr(), request.cast::<u8>(), id.len());
         check(
-          b::rcl_action_send_result_request(self.client.as_ref(), get_result_req, &mut result_seq),
+          b::rcl_action_send_result_request(self.raw(), request, &mut seq),
           "rcl_action_send_result_request",
         )?;
       }
-
-      self.wait_and_take_result_response(context, guard, get_result_resp, timeout, &mut pump)?;
-
-      serialize_message(action_ts.get_result_response, get_result_resp)
-    })();
-
-    destroy_message(action_ts.send_goal_request, send_goal_req);
-    destroy_message(action_ts.send_goal_response, send_goal_resp);
-    destroy_message(action_ts.get_result_request, get_result_req);
-    destroy_message(action_ts.get_result_response, get_result_resp);
-    result
+      Ok(seq)
+    })
   }
 
-  /// Cancel a goal; returns CancelGoal_Response CDR.
-  pub fn cancel_goal(
-    &mut self,
-    context: *mut b::rcl_context_t,
-    guard: *const b::rcl_guard_condition_t,
-    action_ts: &ActionTypeSupport,
-    operation_id: [u8; 16],
-    timeout: Duration,
-  ) -> Result<Vec<u8>, RclError> {
-    let cancel_req = allocate_message(action_ts.cancel_request)?;
-    let cancel_resp = allocate_message(action_ts.cancel_response)?;
-
-    let result = (|| {
-      // SAFETY: GoalInfo.goal_id.uuid is the first 16 bytes of CancelGoal_Request.
+  pub fn begin_cancel(&self, ts: &ActionTypeSupport, id: [u8; 16]) -> Result<i64, RclError> {
+    Self::with_message(ts.cancel_request, |request| {
+      let mut seq = 0;
+      // The zero-initialized stamp plus exact UUID cancels only this goal.
       unsafe {
-        std::ptr::copy_nonoverlapping(operation_id.as_ptr(), cancel_req as *mut u8, 16);
-      }
-      let mut seq = 0i64;
-      unsafe {
+        std::ptr::copy_nonoverlapping(id.as_ptr(), request.cast::<u8>(), id.len());
         check(
-          b::rcl_action_send_cancel_request(self.client.as_ref(), cancel_req, &mut seq),
+          b::rcl_action_send_cancel_request(self.raw(), request, &mut seq),
           "rcl_action_send_cancel_request",
         )?;
       }
-      self.wait_and_take_cancel_response(
-        context,
-        guard,
-        action_ts.cancel_response,
-        cancel_resp,
-        timeout,
-      )?;
-      serialize_message(action_ts.cancel_response, cancel_resp)
-    })();
+      Ok(seq)
+    })
+  }
 
-    destroy_message(action_ts.cancel_request, cancel_req);
-    destroy_message(action_ts.cancel_response, cancel_resp);
+  pub fn take_goal_ack(&self, ts: &ActionTypeSupport) -> Result<Option<(i64, bool)>, RclError> {
+    self.take_response(ts.send_goal_response, b::rcl_action_take_goal_response, |ptr| {
+      Ok(unsafe { *ptr.cast::<bool>() })
+    })
+  }
+
+  pub fn take_result(&self, ts: &ActionTypeSupport) -> Result<Option<(i64, Vec<u8>)>, RclError> {
+    self.take_response(ts.get_result_response, b::rcl_action_take_result_response, |ptr| {
+      serialize_message(ts.get_result_response, ptr)
+    })
+  }
+
+  pub fn take_cancel_result(
+    &self,
+    ts: &ActionTypeSupport,
+  ) -> Result<Option<(i64, Vec<u8>)>, RclError> {
+    self.take_response(ts.cancel_response, b::rcl_action_take_cancel_response, |ptr| {
+      serialize_message(ts.cancel_response, ptr)
+    })
+  }
+
+  pub fn take_feedback(&self, ts: &ActionTypeSupport) -> Result<Option<ActionFeedback>, RclError> {
+    Self::with_message(ts.feedback_message, |ptr| {
+      let ret = unsafe { b::rcl_action_take_feedback(self.raw(), ptr) };
+      if !Self::check_take(ret, "rcl_action_take_feedback")? {
+        return Ok(None);
+      }
+      let mut id = [0; 16];
+      unsafe {
+        std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), id.as_mut_ptr(), id.len());
+      }
+      // Expose the standalone Feedback body, not the native UUID wrapper.
+      let body = unsafe { ptr.add(id.len()) };
+      Ok(Some((id, serialize_message(ts.feedback, body)?)))
+    })
+  }
+
+  pub fn take_status(&self, ts: MessageTypeSupport) -> Result<Option<Vec<u8>>, RclError> {
+    Self::with_message(ts, |ptr| {
+      let ret = unsafe { b::rcl_action_take_status(self.raw(), ptr) };
+      if !Self::check_take(ret, "rcl_action_take_status")? {
+        return Ok(None);
+      }
+      serialize_message(ts, ptr).map(Some)
+    })
+  }
+
+  fn take_response<T>(
+    &self,
+    ts: MessageTypeSupport,
+    take: unsafe extern "C" fn(
+      *const b::rcl_action_client_t,
+      *mut b::rmw_request_id_t,
+      *mut c_void,
+    ) -> b::rcl_ret_t,
+    decode: impl FnOnce(*mut c_void) -> Result<T, RclError>,
+  ) -> Result<Option<(i64, T)>, RclError> {
+    Self::with_message(ts, |ptr| {
+      let mut header = b::rmw_request_id_t { writer_guid: [0; 16], sequence_number: 0 };
+      let ret = unsafe { take(self.raw(), &mut header, ptr) };
+      if !Self::check_take(ret, "take action response")? {
+        return Ok(None);
+      }
+      Ok(Some((header.sequence_number, decode(ptr)?)))
+    })
+  }
+
+  fn check_take(ret: b::rcl_ret_t, operation: &str) -> Result<bool, RclError> {
+    if ret == RCL_ACTION_CLIENT_TAKE_FAILED {
+      unsafe { b::rcutils_reset_error() };
+      return Ok(false);
+    }
+    check(ret, operation)?;
+    Ok(true)
+  }
+
+  fn with_message<T>(
+    ts: MessageTypeSupport,
+    read: impl FnOnce(*mut c_void) -> Result<T, RclError>,
+  ) -> Result<T, RclError> {
+    let ptr = allocate_message(ts)?;
+    let result = read(ptr);
+    destroy_message(ts, ptr);
     result
-  }
-
-  fn wait_and_take_goal_response<F>(
-    &self,
-    context: *mut b::rcl_context_t,
-    guard: *const b::rcl_guard_condition_t,
-    response: *mut c_void,
-    timeout: Duration,
-    pump: &mut F,
-  ) -> Result<(), RclError>
-  where
-    F: FnMut() -> Result<(), RclError>,
-  {
-    let deadline = Instant::now() + timeout;
-    loop {
-      pump()?;
-      let remaining = deadline.saturating_duration_since(Instant::now());
-      if remaining.is_zero() {
-        return Err(RclError {
-          ret: RCL_TIMEOUT,
-          message: "action goal response timed out".to_owned(),
-        });
-      }
-      let slice = remaining.min(Duration::from_millis(50));
-      let _ = self.wait_action_ready(context, guard, slice)?;
-      let mut header = b::rmw_request_id_t { writer_guid: [0; 16], sequence_number: 0 };
-      let ret =
-        unsafe { b::rcl_action_take_goal_response(self.client.as_ref(), &mut header, response) };
-      if ret == RCL_ACTION_CLIENT_TAKE_FAILED {
-        unsafe { b::rcutils_reset_error() };
-        continue;
-      }
-      return check(ret, "rcl_action_take_goal_response");
-    }
-  }
-
-  fn wait_and_take_result_response<F>(
-    &self,
-    context: *mut b::rcl_context_t,
-    guard: *const b::rcl_guard_condition_t,
-    response: *mut c_void,
-    timeout: Duration,
-    pump: &mut F,
-  ) -> Result<(), RclError>
-  where
-    F: FnMut() -> Result<(), RclError>,
-  {
-    let deadline = Instant::now() + timeout;
-    loop {
-      pump()?;
-      let remaining = deadline.saturating_duration_since(Instant::now());
-      if remaining.is_zero() {
-        return Err(RclError {
-          ret: RCL_TIMEOUT,
-          message: "action result response timed out".to_owned(),
-        });
-      }
-      let slice = remaining.min(Duration::from_millis(50));
-      let _ = self.wait_action_ready(context, guard, slice)?;
-      let mut header = b::rmw_request_id_t { writer_guid: [0; 16], sequence_number: 0 };
-      let ret =
-        unsafe { b::rcl_action_take_result_response(self.client.as_ref(), &mut header, response) };
-      if ret == RCL_ACTION_CLIENT_TAKE_FAILED {
-        unsafe { b::rcutils_reset_error() };
-        continue;
-      }
-      return check(ret, "rcl_action_take_result_response");
-    }
-  }
-
-  fn wait_and_take_cancel_response(
-    &self,
-    context: *mut b::rcl_context_t,
-    guard: *const b::rcl_guard_condition_t,
-    _response_ts: MessageTypeSupport,
-    response: *mut c_void,
-    timeout: Duration,
-  ) -> Result<(), RclError> {
-    let deadline = Instant::now() + timeout;
-    loop {
-      let remaining = deadline.saturating_duration_since(Instant::now());
-      if remaining.is_zero() {
-        return Err(RclError {
-          ret: RCL_TIMEOUT,
-          message: "action cancel response timed out".to_owned(),
-        });
-      }
-      let slice = remaining.min(Duration::from_millis(50));
-      let _ = self.wait_action_ready(context, guard, slice)?;
-      let mut header = b::rmw_request_id_t { writer_guid: [0; 16], sequence_number: 0 };
-      let ret =
-        unsafe { b::rcl_action_take_cancel_response(self.client.as_ref(), &mut header, response) };
-      if ret == RCL_ACTION_CLIENT_TAKE_FAILED {
-        unsafe { b::rcutils_reset_error() };
-        continue;
-      }
-      return check(ret, "rcl_action_take_cancel_response");
-    }
-  }
-
-  fn wait_action_ready(
-    &self,
-    context: *mut b::rcl_context_t,
-    guard: *const b::rcl_guard_condition_t,
-    timeout: Duration,
-  ) -> Result<bool, RclError> {
-    let mut num_subs = 0;
-    let mut num_gc = 0;
-    let mut num_timers = 0;
-    let mut num_clients = 0;
-    let mut num_services = 0;
-    unsafe {
-      check(
-        b::rcl_action_client_wait_set_get_num_entities(
-          self.client.as_ref(),
-          &mut num_subs,
-          &mut num_gc,
-          &mut num_timers,
-          &mut num_clients,
-          &mut num_services,
-        ),
-        "rcl_action_client_wait_set_get_num_entities",
-      )?;
-    }
-    let mut wait_set = WaitSet::new(context, num_subs, num_clients, num_services, num_gc + 1)?;
-    let ready = wait_set.wait_action_client(self, guard, timeout.as_nanos() as i64)?;
-    wait_set.fini();
-    Ok(ready)
   }
 
   pub fn fini(mut self, attachment: &mut Attachment) {
@@ -1582,43 +1477,6 @@ impl WaitSet {
         }
       }
       Ok(ready)
-    }
-  }
-
-  /// Wait for an action client's internal entities to become ready.
-  pub fn wait_action_client(
-    &mut self,
-    action_client: &ActionClient,
-    guard: *const b::rcl_guard_condition_t,
-    timeout_ns: i64,
-  ) -> Result<bool, RclError> {
-    unsafe {
-      check(b::rcl_wait_set_clear(self.wait_set.as_mut()), "rcl_wait_set_clear")?;
-      let mut client_index = 0;
-      let mut subscription_index = 0;
-      check(
-        b::rcl_action_wait_set_add_action_client(
-          self.wait_set.as_mut(),
-          action_client.raw(),
-          &mut client_index,
-          &mut subscription_index,
-        ),
-        "rcl_action_wait_set_add_action_client",
-      )?;
-      if !guard.is_null() {
-        check(
-          b::rcl_wait_set_add_guard_condition(self.wait_set.as_mut(), guard, std::ptr::null_mut()),
-          "rcl_wait_set_add_guard_condition",
-        )?;
-      }
-      let ret = b::rcl_wait(self.wait_set.as_mut(), timeout_ns);
-      if ret == RCL_TIMEOUT {
-        b::rcutils_reset_error();
-        return Ok(false);
-      }
-      check(ret, "rcl_wait")?;
-      let client_ready = !(*self.wait_set.clients.add(client_index)).is_null();
-      Ok(client_ready)
     }
   }
 
