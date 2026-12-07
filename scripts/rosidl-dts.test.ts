@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, writeFile, mkdir, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { stableJsonCompact } from "./cdr-corpus.ts";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { expectedTopicRihs, registerGeneratedInterfaces } from "../typescript/src/generated-codecs.ts";
+import { expectedTopicBundleSha, expectedTopicRihs, registerGeneratedInterfaces } from "../typescript/src/generated-codecs.ts";
 import {
   PROJECT_PACKAGE_RELS,
   USER_HELP,
@@ -408,5 +410,80 @@ describe("rosidl-dts project artifacts", () => {
     expect(ts).toContain('static readonly typeName = "my_interfaces/msg/Status" as const');
     expect(ts).toContain("export const my_interfaces = {");
     expect(USER_HELP).toContain("npx rcl-web gen --package");
+  });
+});
+
+
+describe("Humble checked topic deployments", () => {
+  test("derives recursive canonical bundles and binds native receipts to installed files", async () => {
+    const work = await mkdtemp(path.join(tmpdir(), "checked-humble-"));
+    const pkg = "humble_fixture";
+    const rootType = `${pkg}/msg/Outer`;
+    const childType = `${pkg}/msg/Reading`;
+    const libraries = ["rosidl_generator_c", "rosidl_typesupport_c", "rosidl_typesupport_fastrtps_c"]
+      .map((suffix) => `lib${pkg}__${suffix}.so`);
+    const sha = (value: string) => createHash("sha256").update(value).digest("hex");
+    const install = async (dir: string, primitive = "int32") => {
+      const prefix = path.join(work, dir);
+      const pkgDir = path.join(prefix, "share", pkg);
+      const index = path.join(prefix, "share", "ament_index", "resource_index", "rosidl_interfaces");
+      const libDir = path.join(prefix, "lib");
+      await Promise.all([mkdir(index, { recursive: true }), mkdir(path.join(pkgDir, "msg"), { recursive: true }), mkdir(libDir, { recursive: true })]);
+      await writeFile(path.join(index, pkg), "msg/Outer.msg\nmsg/Outer.idl\nmsg/Reading.msg\nmsg/Reading.idl");
+      await writeFile(path.join(pkgDir, "package.xml"), `<package><name>${pkg}</name></package>`);
+      await writeFile(path.join(pkgDir, "msg", "Outer.msg"), "Reading nested  \r\n\r\n");
+      await writeFile(path.join(pkgDir, "msg", "Reading.msg"), `${primitive} count\n`);
+      for (const name of ["Outer", "Reading"]) await writeFile(path.join(pkgDir, "msg", `${name}.idl`), "generated");
+      for (const lib of libraries) await writeFile(path.join(libDir, lib), `fixture:${primitive}:${lib}`);
+      return { pkgDir, libDir };
+    };
+    try {
+      const good = await install("good");
+      const stale = await install("stale", "float32");
+      const args = (flag: string, dir: string, out: string) => ["gen", flag, "--package", dir, "--out", out];
+      const receiptDir = path.join(work, "receipts");
+      const goodTs = path.join(work, "good.ts");
+      const staleTs = path.join(work, "stale.ts");
+      expect(await runUserCli(args("--provision-humble", good.pkgDir, receiptDir))).toBe(0);
+      expect(await runUserCli(args("--checked-humble", good.pkgDir, goodTs))).toBe(0);
+      expect(await runUserCli(args("--checked-humble", stale.pkgDir, staleTs))).toBe(0);
+      const bundle = await readFile(path.join(receiptDir, `${pkg}.msg.Outer.bundle.json`), "utf8");
+      expect(bundle).toBe(stableJsonCompact(JSON.parse(bundle)) + "\n");
+      expect(JSON.parse(bundle)).toMatchObject({
+        root_type_name: rootType,
+        dependency_graph: [{ from: rootType, to: childType }],
+        sources: [
+          { type_name: rootType, content: "Reading nested\n" },
+          { type_name: childType, content: "int32 count\n" },
+        ],
+      });
+      const receipt = JSON.parse(await readFile(path.join(receiptDir, `${pkg}.msg.Outer.native.json`), "utf8"));
+      expect(receipt).toEqual({
+        format: "rclweb-humble-native-topic-v1",
+        bundle_sha256: sha(bundle),
+        libraries: Object.fromEntries(libraries.map((lib) => [lib, sha(`fixture:int32:${lib}`)])),
+      });
+      expect(await readFile(goodTs, "utf8")).toContain(`"${rootType}":"${receipt.bundle_sha256}"`);
+      expect(await readFile(staleTs, "utf8")).not.toContain(receipt.bundle_sha256);
+      expect(await runUserCli(args("--provision-humble", good.pkgDir, receiptDir))).toBe(1);
+      await rm(path.join(good.libDir, libraries.at(-1)!));
+      expect(await runUserCli(args("--checked-humble", good.pkgDir, path.join(work, "missing.ts")))).toBe(1);
+      await expect(readFile(path.join(work, "missing.ts"), "utf8")).rejects.toThrow();
+    } finally {
+      await rm(work, { recursive: true, force: true });
+    }
+  });
+
+  test("checked Humble catalog identity is complete, exclusive and snapshotted", () => {
+    const typeName = "checked_humble_catalog/msg/Reading";
+    const identities = { [typeName]: "b".repeat(64) };
+    const base = { layouts: { [typeName]: [] }, topics: new Set([typeName]), operations: {}, create: () => ({}) };
+    expect(() => registerGeneratedInterfaces({ ...base, topicBundleSha: {} })).toThrow("every topic");
+    expect(() => registerGeneratedInterfaces({ ...base, topicBundleSha: identities, topicRihs: {} })).toThrow("one topic identity");
+    expect(() => registerGeneratedInterfaces({ ...base, topicBundleSha: { [typeName]: "a".repeat(64) } })).toThrow("invalid");
+    registerGeneratedInterfaces({ ...base, topicBundleSha: identities });
+    identities[typeName] = "c".repeat(64);
+    expect(expectedTopicBundleSha(typeName)).toBe("b".repeat(64));
+    expect(expectedTopicRihs(typeName)).toBeUndefined();
   });
 });

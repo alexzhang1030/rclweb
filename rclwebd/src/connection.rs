@@ -536,14 +536,17 @@ impl<'a> ConnState<'a> {
       }
     }
 
-    // An explicit RIHS on a Jazzy topic is a request to verify the installed
-    // message. A known demo identity retains legacy behavior; the frozen
-    // Phase 1 registry already owns its topic identities.
-    if self.config.support_row.ros_distro == "jazzy"
-      && matches!(kind, OperationKind::TopicSubscribe | OperationKind::TopicPublish)
+    // Explicit checked identities are verified before creating a ROS entity.
+    // Legacy placeholders and the frozen Phase 1 entries keep their path.
+    if matches!(kind, OperationKind::TopicSubscribe | OperationKind::TopicPublish)
+      && (self.config.support_row.ros_distro == "jazzy" || self.config.support_row.id == "H-FT")
     {
-      let checked = match topic_rihs_to_verify(msg, &type_name) {
-        Ok(Some(expected_rihs)) => backend.verify_topic_rihs(&type_name, expected_rihs).await,
+      let row = self.config.support_row;
+      let humble = row.id == "H-FT";
+      let demo = if humble { control::BUNDLE_DEMO } else { control::RIHS_DEMO };
+      let checked = match topic_identity_to_verify(msg, &type_name, row.schema_scheme(), demo) {
+        Ok(Some(expected)) if humble => backend.verify_topic_bundle(&type_name, expected).await,
+        Ok(Some(expected)) => backend.verify_topic_rihs(&type_name, expected).await,
         Ok(None) => Ok(()),
         Err(err) => Err(err),
       };
@@ -1023,12 +1026,19 @@ impl<'a> ConnState<'a> {
   }
 }
 
-fn topic_rihs_to_verify<'m>(
+fn topic_identity_to_verify<'m>(
   msg: &'m ControlMessage<'_>,
   type_name: &str,
+  required_scheme: &str,
+  demo: &str,
 ) -> Result<Option<&'m str>, BackendError> {
-  let unavailable =
-    || BackendError::schema_unavailable("schema_unavailable: Jazzy topic requires a REP-2011 RIHS");
+  let unavailable = || {
+    BackendError::schema_unavailable(if required_scheme == rclweb::SCHEME_REP2011_RIHS {
+      "schema_unavailable: Jazzy topic requires a REP-2011 RIHS"
+    } else {
+      "schema_unavailable: Humble topic requires a deployment bundle identity"
+    })
+  };
   let Some(CborValue::Map(identity)) = msg.fields.get(&3) else {
     return Err(unavailable());
   };
@@ -1045,10 +1055,10 @@ fn topic_rihs_to_verify<'m>(
   };
   let scheme = get(1).ok_or_else(unavailable)?;
   let expected = get(2).ok_or_else(unavailable)?;
-  if scheme != rclweb::SCHEME_REP2011_RIHS {
+  if scheme != required_scheme {
     return Err(unavailable());
   }
-  if expected == control::RIHS_DEMO {
+  if expected == demo {
     return Ok(None);
   }
   let is_frozen_identity = rclweb::schema_identity_for_type(type_name, scheme)

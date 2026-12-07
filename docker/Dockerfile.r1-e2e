@@ -56,7 +56,10 @@ COPY . /workspace
 RUN bun install --frozen-lockfile \
   && . "/opt/ros/$ROS_DISTRO/setup.sh" \
   && if [ "$BUILD_CUSTOM_INTERFACES" = 1 ]; then \
-    cargo build --locked -p rclwebd --features ros --release --bin rclwebd; \
+    cargo build --locked -p rclwebd --features ros --release --bin rclwebd \
+    && if [ "$ROS_DISTRO" = humble ]; then \
+      cargo test --locked -p rclwebd --features ros --release --lib receipt_must_bind_actual_loaded_humble_artifacts; \
+    fi; \
   else \
     cargo build --locked -p rclwebd --features ros --release --bin rclwebd --example status_monitor; \
   fi \
@@ -71,8 +74,8 @@ RUN if [ "$BUILD_CUSTOM_INTERFACES" = 1 ]; then \
   && rm -rf /tmp/custom-interfaces; \
   fi
 
-# Install separate stale Jazzy build metadata for the negative browser control.
-RUN if [ "$BUILD_CUSTOM_INTERFACES" = 1 ] && [ "$ROS_DISTRO" = jazzy ]; then \
+# Install a separate stale ROS package for the negative browser control.
+RUN if [ "$BUILD_CUSTOM_INTERFACES" = 1 ]; then \
   . "/opt/ros/$ROS_DISTRO/setup.sh" \
   && cp -r examples/custom-interfaces/rclweb_external_fixture /tmp/stale-interfaces \
   && sed -i 's/^int32 count$/float32 count/' /tmp/stale-interfaces/msg/Reading.msg \

@@ -566,6 +566,14 @@ the legacy placeholder path does not prove schema agreement. An unavailable
 or mismatching native identity rejects the checked channel with
 `schema_unavailable` (10). The capability does not cover Humble or RPCs.
 
+Extension capability 5 signals the equivalent opt-in for Humble/Fast DDS
+(H-FT) with provisioned local deployment receipts. Checked Humble topics use
+the existing `rclweb-schema-v1` canonical recursive bundle digest. The
+gateway must compare against the bundle bound to the actual loaded native
+artifact and reject unavailable or differing proof before attachment
+(`schema_unavailable`, 10). Lack of the negotiated capability fails locally
+in the client; neither scheme falls back to the demo identity.
+
 ## ChannelReady
 
 Success (`allow`/`limited`): MUST include `effective_budgets` (key 12) and `effective_priority` (key 59).

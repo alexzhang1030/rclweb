@@ -250,6 +250,17 @@ pub trait RosBackend: Send + Sync + 'static {
     )))
   }
 
+  /// Confirm a provisioned Humble topic bundle before native attachment.
+  fn verify_topic_bundle(
+    &self,
+    _type_name: &str,
+    _expected: &str,
+  ) -> impl Future<Output = Result<(), BackendError>> + Send {
+    std::future::ready(Err(BackendError::schema_unavailable(
+      "schema_unavailable: installed ROS topic deployment bundle is unavailable",
+    )))
+  }
+
   /// Create a serialized subscription; samples flow into `sink` tagged with
   /// the channel id.
   fn create_subscription(

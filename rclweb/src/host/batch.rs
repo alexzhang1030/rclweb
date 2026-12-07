@@ -45,7 +45,8 @@
 //!     fields: [ name_len:u16, name..., offset:u32, datatype:u8, count:u32 ]...,
 //!     data_len:u32, data... }`
 //! - `18` SendGenerated `{ channel_id:u32, type_len:u16, type..., value_len:u32, value... }`
-//! - `19` OpenCheckedTopic: Subscribe fields plus `{ publish:u8, rihs_len:u16, rihs... }`
+//! - `19` OpenCheckedTopic: Subscribe fields plus `{ publish:u8, hash_len:u16, hash... }`
+//! - `20` OpenCheckedHumbleTopic: same binary layout, hash is the canonical bundle SHA-256
 //!
 //! ## Outbound result (engine → host)
 //!
@@ -120,6 +121,7 @@ pub const CMD_SEND_ACTION_STATUS: u8 = 16;
 pub const CMD_SEND_POINT_CLOUD2: u8 = 17;
 pub const CMD_SEND_GENERATED: u8 = 18;
 pub const CMD_OPEN_CHECKED_TOPIC: u8 = 19;
+pub const CMD_OPEN_CHECKED_HUMBLE_TOPIC: u8 = 20;
 
 pub const APP_BOOTSTRAP_COMPLETE: u8 = 1;
 pub const APP_SESSION_READY: u8 = 2;
@@ -278,7 +280,7 @@ fn decode_command(bytes: &[u8], offset: &mut usize, cmd: u8) -> Result<AppComman
       *offset += token_len;
       Ok(AppCommand::Authenticate { correlation, scheme, token })
     }
-    CMD_SUBSCRIBE | CMD_OPEN_CHECKED_TOPIC => {
+    CMD_SUBSCRIBE | CMD_OPEN_CHECKED_TOPIC | CMD_OPEN_CHECKED_HUMBLE_TOPIC => {
       if *offset + 16 + 4 + 4 + 2 > bytes.len() {
         return Err(BatchError::Truncated);
       }
@@ -309,7 +311,7 @@ fn decode_command(bytes: &[u8], offset: &mut usize, cmd: u8) -> Result<AppComman
         .map_err(|_| BatchError::BadKind)?
         .to_owned();
       *offset += type_len;
-      if cmd == CMD_OPEN_CHECKED_TOPIC {
+      if cmd != CMD_SUBSCRIBE {
         if *offset + 3 > bytes.len() {
           return Err(BatchError::Truncated);
         }
@@ -328,16 +330,30 @@ fn decode_command(bytes: &[u8], offset: &mut usize, cmd: u8) -> Result<AppComman
           .map_err(|_| BatchError::BadKind)?
           .to_owned();
         *offset += size;
-        return Ok(AppCommand::OpenCheckedTopic {
-          correlation,
-          channel_id,
-          topic,
-          type_name,
-          qos_reliability,
-          qos_depth,
-          domain_id,
-          publish,
-          rihs,
+        return Ok(if cmd == CMD_OPEN_CHECKED_TOPIC {
+          AppCommand::OpenCheckedTopic {
+            correlation,
+            channel_id,
+            topic,
+            type_name,
+            qos_reliability,
+            qos_depth,
+            domain_id,
+            publish,
+            rihs,
+          }
+        } else {
+          AppCommand::OpenCheckedHumbleTopic {
+            correlation,
+            channel_id,
+            topic,
+            type_name,
+            qos_reliability,
+            qos_depth,
+            domain_id,
+            publish,
+            bundle_sha256: rihs,
+          }
         });
       }
       Ok(AppCommand::Subscribe {
@@ -943,6 +959,31 @@ fn encode_command(out: &mut Vec<u8>, cmd: &AppCommand) {
       out.push(u8::from(*publish));
       write_u16(out, rihs.len() as u16);
       out.extend_from_slice(rihs.as_bytes());
+    }
+    AppCommand::OpenCheckedHumbleTopic {
+      correlation,
+      channel_id,
+      topic,
+      type_name,
+      qos_reliability,
+      qos_depth,
+      domain_id,
+      publish,
+      bundle_sha256,
+    } => {
+      out.extend_from_slice(&[CMD_OPEN_CHECKED_HUMBLE_TOPIC, 0, 0, 0]);
+      out.extend_from_slice(correlation);
+      write_u32(out, *channel_id);
+      let depth = (*qos_depth).min(u32::from(u16::MAX)) as u16;
+      out.extend_from_slice(&[*qos_reliability, *domain_id]);
+      write_u16(out, depth);
+      write_u16(out, topic.len() as u16);
+      out.extend_from_slice(topic.as_bytes());
+      write_u16(out, type_name.len() as u16);
+      out.extend_from_slice(type_name.as_bytes());
+      out.push(u8::from(*publish));
+      write_u16(out, bundle_sha256.len() as u16);
+      out.extend_from_slice(bundle_sha256.as_bytes());
     }
     AppCommand::Subscribe {
       correlation,

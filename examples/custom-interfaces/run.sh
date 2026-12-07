@@ -45,17 +45,27 @@ bun run scripts/npm-pack.ts --stage
 archives=("$app"/rcl-web-*.tgz)
 [[ ${#archives[@]} == 1 ]]
 tar -xzf "${archives[0]}" -C "$app"
-if [[ "$ROS_DISTRO" == jazzy ]]; then
-  bun "$app/package/dist/cli.js" gen --checked-jazzy \
-    --package "$overlay/share/rclweb_external_fixture" --out "$app/generated.ts"
+cli="$app/package/dist/cli.js"
+installed="$overlay/share/rclweb_external_fixture"
+case "$ROS_DISTRO:${RCLWEB_CUSTOM_HUMBLE_CHECKED:-0}" in
+  jazzy:*) checked_flag=--checked-jazzy ;;
+  humble:1)
+    checked_flag=--checked-humble
+    export RCLWEBD_HUMBLE_SCHEMA_DIR="$app/native-bundles"
+    bun "$cli" gen --provision-humble --package "$installed" --out "$RCLWEBD_HUMBLE_SCHEMA_DIR"
+    ;;
+  *) checked_flag= ;;
+esac
+if [[ -n "$checked_flag" ]]; then
+  bun "$cli" gen "$checked_flag" --package "$installed" --out "$app/generated.ts"
   if [[ -n "${RCLWEB_CUSTOM_STALE_OVERLAY:-}" ]]; then
     mkdir -p "$app/stale"
-    bun "$app/package/dist/cli.js" gen --checked-jazzy \
+    bun "$cli" gen "$checked_flag" \
       --package "$RCLWEB_CUSTOM_STALE_OVERLAY/share/rclweb_external_fixture" --out "$app/stale/generated.ts"
     cp examples/custom-interfaces/browser-stale.ts "$app/stale/browser.ts"
   fi
 else
-  bun "$app/package/dist/cli.js" gen --package examples/custom-interfaces/rclweb_external_fixture --out "$app/generated.ts"
+  bun "$cli" gen --package examples/custom-interfaces/rclweb_external_fixture --out "$app/generated.ts"
 fi
 cp examples/custom-interfaces/browser.ts "$app/browser.ts"
 

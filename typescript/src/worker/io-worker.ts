@@ -531,6 +531,7 @@ self.onmessage = async (ev: MessageEvent<MainToWorker>) => {
           topic: msg.topic,
           typeName: msg.typeName,
           rihs: msg.rihs,
+          bundleSha: msg.bundleSha,
           qosReliability: msg.qosReliability,
           qosDepth: msg.qosDepth,
         });
@@ -549,6 +550,7 @@ self.onmessage = async (ev: MessageEvent<MainToWorker>) => {
           topic: msg.topic,
           typeName: msg.typeName,
           rihs: msg.rihs,
+          bundleSha: msg.bundleSha,
           qosReliability: msg.qosReliability,
           qosDepth: msg.qosDepth,
         });

@@ -37,6 +37,11 @@ enum Command {
     expected_rihs: String,
     reply: oneshot::Sender<Result<(), BackendError>>,
   },
+  VerifyTopicBundle {
+    type_name: String,
+    expected: String,
+    reply: oneshot::Sender<Result<(), BackendError>>,
+  },
   CreateSubscription {
     spec: ChannelSpec,
     sink: mpsc::Sender<SubscriptionSample>,
@@ -190,6 +195,16 @@ impl RosBackend for RclBackend {
     self.send(Command::VerifyTopicRihs {
       type_name: type_name.to_owned(),
       expected_rihs: expected_rihs.to_owned(),
+      reply,
+    })?;
+    Self::await_reply(rx).await?
+  }
+
+  async fn verify_topic_bundle(&self, type_name: &str, expected: &str) -> Result<(), BackendError> {
+    let (reply, rx) = oneshot::channel();
+    self.send(Command::VerifyTopicBundle {
+      type_name: type_name.to_owned(),
+      expected: expected.to_owned(),
       reply,
     })?;
     Self::await_reply(rx).await?
@@ -720,6 +735,22 @@ impl Worker {
           )),
           None => Err(BackendError::schema_unavailable(
             "schema_unavailable: installed ROS topic RIHS is unavailable",
+          )),
+        };
+        let _ = reply.send(result);
+      }
+      Command::VerifyTopicBundle { type_name, expected, reply } => {
+        let installed = support_row_from_env()
+          .ok()
+          .filter(|row| row.id == "H-FT")
+          .and_then(|_| typesupport::topic_bundle_sha(&type_name));
+        let result = match installed {
+          Some(installed) if installed == expected => Ok(()),
+          Some(_) => Err(BackendError::schema_unavailable(
+            "schema_mismatch: installed ROS topic deployment bundle differs",
+          )),
+          None => Err(BackendError::schema_unavailable(
+            "schema_unavailable: installed ROS topic deployment bundle is unavailable or untrusted",
           )),
         };
         let _ = reply.send(result);

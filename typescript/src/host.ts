@@ -343,6 +343,7 @@ export class IoHost {
     qosDepth?: number;
     domainId?: number;
     rihs?: string;
+    bundleSha?: string;
   }): void {
     this.#enqueue({
       type: "command",
@@ -353,6 +354,7 @@ export class IoHost {
         topic: args.topic,
         typeName: args.typeName,
         rihs: args.rihs,
+        bundleSha: args.bundleSha,
         qosReliability: args.qosReliability ?? 1,
         qosDepth: args.qosDepth ?? 5,
         domainId: args.domainId ?? 0,
@@ -369,6 +371,7 @@ export class IoHost {
     qosDepth?: number;
     domainId?: number;
     rihs?: string;
+    bundleSha?: string;
   }): void {
     this.#enqueue({
       type: "command",
@@ -379,6 +382,7 @@ export class IoHost {
         topic: args.topic,
         typeName: args.typeName,
         rihs: args.rihs,
+        bundleSha: args.bundleSha,
         qosReliability: args.qosReliability ?? 1,
         qosDepth: args.qosDepth ?? 5,
         domainId: args.domainId ?? 0,
