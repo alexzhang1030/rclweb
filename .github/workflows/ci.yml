@@ -142,3 +142,23 @@ jobs:
           set -euo pipefail
           docker compose -f docker/compose.r1-e2e.yml build
           docker compose -f docker/compose.r1-e2e.yml run --rm e2e
+
+      - name: Set up Bun for the browser smoke
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: .bun-version
+
+      - name: Render Jazzy status in a real Chromium browser
+        shell: bash
+        run: |
+          set -euo pipefail
+          chrome_dir="$(mktemp -d)"
+          curl --fail --silent --show-error --retry 2 --max-time 120 \
+            https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.107/linux64/chrome-headless-shell-linux64.zip \
+            -o "$chrome_dir/chrome.zip"
+          unzip -q "$chrome_dir/chrome.zip" -d "$chrome_dir"
+          export CHROMIUM_BIN="$chrome_dir/chrome-headless-shell-linux64/chrome-headless-shell"
+          "$CHROMIUM_BIN" --version
+          trap 'docker compose -f docker/compose.r1-e2e.yml logs status-monitor || true; docker compose -f docker/compose.r1-e2e.yml down' EXIT
+          docker compose -f docker/compose.r1-e2e.yml up --build --detach status-monitor
+          RCLWEB_CHROME_NO_SANDBOX=1 bun examples/status-monitor/smoke.ts

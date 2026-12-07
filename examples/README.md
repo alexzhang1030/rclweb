@@ -11,3 +11,6 @@ Runnable consumers of `rcl-web`.
 Both packages depend on `"rcl-web": "workspace:*"`. That specifier
 resolves to the tsdown `dist/` bundle. Run `just setup` and `just build`
 from the repository root before either example.
+
+- [Jazzy status monitor](./status-monitor/README.md): real ROS 2
+  `/status` in a read-only browser page, served by an embedded gateway.

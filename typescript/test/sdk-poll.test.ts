@@ -72,6 +72,7 @@ test("public runtime exports stay application-facing", async () => {
     "action_msgs",
     "builtin_interfaces",
     "composition_interfaces",
+    "createContext",
     "decodeCertificateHashValue",
     "diagnostic_msgs",
     "fetchLocalDevTlsHashes",

@@ -7,7 +7,7 @@ the ROS graph, then use `Node` the way you use rclcpp.
 ```ts
 import { init, Node, std_msgs } from "rcl-web";
 
-await init();
+await init("ws://127.0.0.1:8794/ws");
 const node = new Node("talker");
 
 const pub = node.createPublisher(std_msgs.msg.String, "chatter", 10);
@@ -20,14 +20,15 @@ node.createSubscription(std_msgs.msg.String, "chatter", 10, (incoming) => {
 });
 ```
 
-- [How to: node, topics, services, actions](./docs/typescript.md)
-- [API reference](./docs/api.md)
-- [Docs site](https://rclweb-website.vercel.app)
+- [Released SDK guide (v0.0.6)](https://github.com/alexzhang1030/rclweb/blob/v0.0.6/docs/typescript.md)
+- In development on `main`: [SDK guide](./docs/typescript.md), [API reference](./docs/api.md), [docs site](https://rclweb-website.vercel.app)
 
-## Install
+## Install v0.0.6
+
+The commands below use the published SDK and gateway, not the development versions on `main`.
 
 ```bash
-npm install rcl-web
+npm install rcl-web@0.0.6
 ```
 
 Your own `.msg` / `.srv` / `.action` files:
@@ -41,12 +42,14 @@ import { my_interfaces } from "./generated/my_interfaces.ts";
 const msg = new my_interfaces.msg.Status();
 ```
 
-[How to](./docs/typescript.md#your-own-message-types). Topic encode/decode
+[Generator guide](https://github.com/alexzhang1030/rclweb/blob/v0.0.6/docs/typescript.md#your-own-message-types). Topic encode/decode
 still covers the types `rcl-web` ships.
 
-`init()` talks to `ws://127.0.0.1:8794/ws`. On the robot (or your laptop)
-run `rclwebd` so that process can join the ROS domain. On Ubuntu 24.04
-(Jazzy) or 22.04 (Humble) the host install is apt
+The published SDK requires a gateway URL. Use `ws://127.0.0.1:8794/ws`
+for a gateway on the same machine as the browser. Start `rclwebd` on a
+machine that can join the ROS domain.
+
+On Ubuntu 24.04 (Jazzy) or 22.04 (Humble) the host install is apt
 ([deploy](./docs/deploy.md#apt), [ADR 0019](./docs/adr/0019-own-apt-repository.md)).
 The package name is `rclwebd`:
 
@@ -56,20 +59,30 @@ sudo apt update
 sudo apt install rclwebd
 ```
 
-Docker (`:humble` for Humble) and a from-source crate build are
-secondary:
+Docker (`:0.0.6-h-ft` for Humble) and a from-source crate build are
+secondary. Run the version-matched image (no clone or toolchain):
 
 ```bash
-docker run --rm --network host ghcr.io/alexzhang1030/rclwebd:jazzy
+docker run --rm --network host ghcr.io/alexzhang1030/rclwebd:0.0.6-j-ft
 ```
 
+For a native install, choose the matching ROS distro and architecture
+from the [v0.0.6 release assets](https://github.com/alexzhang1030/rclweb/releases/tag/v0.0.6).
+The installer linked in the original v0.0.6 docs moved off `main`; use the
+[tagged installer](https://github.com/alexzhang1030/rclweb/blob/v0.0.6/scripts/install-rclwebd.sh)
+with `--version v0.0.6` for that release.
+
+Or build from crates.io (needs Rust plus the ROS 2 development libraries):
+
 ```bash
-cargo install rclwebd --features ros
+cargo install rclwebd --version 0.0.6 --features ros
 rclwebd
 ```
 
-Another host: `init("192.168.1.10")`. Rows, images, and operations:
-[deploy](./docs/deploy.md).
+For a WebSocket gateway on another host, use its full URL, for example
+`init("ws://192.168.1.10:8794/ws")`. See the [v0.0.6 deployment guide](https://github.com/alexzhang1030/rclweb/blob/v0.0.6/docs/deploy.md)
+for deployment options, or [main deployment docs](./docs/deploy.md) for
+in-development behavior. Use `wss://` when connecting from an HTTPS page.
 
 ## License
 

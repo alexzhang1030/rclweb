@@ -6,13 +6,16 @@
 import { afterEach, expect, test } from "bun:test";
 import path from "node:path";
 import {
+  createContext,
   init,
   Node,
   ok,
   rclweb_cdr_interfaces,
   sensor_msgs,
   shutdown,
+  spin,
   std_msgs,
+  type RclwebContext,
 } from "../src/index.ts";
 import { scriptedPeerFixtures, replaceFramePayload } from "./scripted-peer.ts";
 
@@ -53,6 +56,7 @@ function serveScripted(options: {
   inboundSample?: boolean;
   inboundFrame?: Uint8Array;
   onOutboundSample?: (bytes: Uint8Array) => void;
+  onClose?: () => void;
 } = {}) {
   const fixtures = scriptedPeerFixtures();
   let step: "hello" | "ready" | "channel" | "sample" | "done" = "hello";
@@ -63,6 +67,9 @@ function serveScripted(options: {
       return new Response("expected websocket", { status: 400 });
     },
     websocket: {
+      close() {
+        options.onClose?.();
+      },
       message(ws, message) {
         const bytes =
           message instanceof ArrayBuffer
@@ -624,4 +631,70 @@ test("Node graph getters match rclcpp names without GraphSnapshot types", async 
   ]);
   expect(node.getActionNamesAndTypes()).toEqual([]);
   server.stop(true);
+});
+
+test("explicit contexts bind their own nodes and close independently of the default", async () => {
+  let closedFirst = 0;
+  let closedSecond = 0;
+  const firstPeer = serveScripted({ onClose: () => closedFirst++ });
+  const secondPeer = serveScripted({ onClose: () => closedSecond++ });
+  const defaultPeer = serveScripted();
+  const options = { wasmUrl: pathToFileUrl(wasmPath) };
+  let first: RclwebContext | undefined;
+  let second: RclwebContext | undefined;
+  try {
+    first = await createContext(`ws://127.0.0.1:${firstPeer.port}`, options);
+    second = await createContext(`ws://127.0.0.1:${secondPeer.port}`, options);
+    expect(first.ok()).toBe(true);
+    expect(second.ok()).toBe(true);
+    expect(ok()).toBe(false);
+    expect(() => new Node("no_default")).toThrow("Node requires rclweb.init()");
+    const initialNode = first.createNode("first", "/a");
+    expect(initialNode.getNamespace()).toBe("/a");
+    const receive = (node: Node) =>
+      new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("sample timeout")), 5000);
+        node.createSubscription(std_msgs.msg.String, "chatter", 10, (msg) => {
+          clearTimeout(timer);
+          resolve(msg.data);
+        });
+      });
+    expect(await receive(initialNode)).toBe("hello-from-fixture");
+
+    const pendingInit = init(`ws://127.0.0.1:${defaultPeer.port}`, options);
+    await expect(init(`ws://127.0.0.1:${defaultPeer.port}`, options)).rejects.toThrow("already called");
+    await pendingInit;
+    const legacyNode = new Node("legacy");
+    expect(legacyNode.getName()).toBe("legacy");
+    const defaultSpin = spin();
+    let secondStopped = false;
+    const secondSpin = second.spin().then(() => { secondStopped = true; });
+    const firstSpin = first.spin();
+    const firstClose = first.shutdown();
+    expect(first.shutdown()).toBe(firstClose);
+    await Promise.all([firstClose, firstSpin]);
+    await waitUntil(() => closedFirst === 1);
+    expect(first.ok()).toBe(false);
+    expect(() => first!.createNode("closed")).toThrow("active rclweb context");
+    expect(ok()).toBe(true);
+    expect(second.ok()).toBe(true);
+    expect(closedSecond).toBe(0);
+    expect(secondStopped).toBe(false);
+
+    await shutdown();
+    await defaultSpin;
+    expect(ok()).toBe(false);
+    expect(second.ok()).toBe(true);
+    expect(await receive(new Node("second", "/b", second))).toBe("hello-from-fixture");
+    expect(secondStopped).toBe(false);
+    await second.shutdown();
+    await secondSpin;
+    await waitUntil(() => closedSecond === 1);
+    expect(second.ok()).toBe(false);
+  } finally {
+    await Promise.allSettled([first?.shutdown(), second?.shutdown(), shutdown()]);
+    firstPeer.stop(true);
+    secondPeer.stop(true);
+    defaultPeer.stop(true);
+  }
 });

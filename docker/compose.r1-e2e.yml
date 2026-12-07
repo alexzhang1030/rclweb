@@ -12,3 +12,13 @@ services:
       RCLWEB_HEALTH_URL: "http://127.0.0.1:8794/healthz"
       RCLWEB_MIN_SAMPLES: "3"
       RCLWEB_TIMEOUT_MS: "60000"
+  status-monitor:
+    profiles: ["status-monitor"]
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.r1-e2e
+    command: ["status-monitor"]
+    environment:
+      RCLWEB_STATUS_BIND: "0.0.0.0:4173"
+    ports:
+      - "127.0.0.1:4173:4173"

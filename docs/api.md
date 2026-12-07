@@ -5,6 +5,7 @@ Public exports of `rcl-web`. How to put them together:
 
 ```ts
 import {
+  createContext,
   init,
   ok,
   shutdown,
@@ -45,6 +46,30 @@ machine. `init` throws if a context already exists. `Node` throws if
 `init` has not run. `spin` waits until `shutdown()`; the browser event
 loop already runs subscription and service callbacks.
 
+### Independent contexts
+
+```ts
+await createContext(): Promise<RclwebContext>
+await createContext(options: InitOptions): Promise<RclwebContext>
+await createContext(options: MessagePortContextOptions): Promise<RclwebContext>
+await createContext(url: string, options?: InitOptions): Promise<RclwebContext>
+```
+
+Each call opens its own gateway connection without changing the default
+used by `init()` and `new Node(name)`. An `RclwebContext` exposes
+`createNode(name, namespace?)`, `ok()`, `spin()`, and `shutdown()`.
+`ok()` reports the local lifecycle, not gateway health. `spin()` resolves
+when that context finishes shutting down. Repeated `shutdown()` calls
+share one close operation and only affect that context. Destroy nodes
+before shutting down to clear any node-owned timers.
+
+For an application-owned connection, `MessagePortContextOptions` supplies
+`{ port: MessagePort, wasmBytes: ArrayBuffer }`. The context uses the
+given port and Wasm on the calling thread, never fetches a URL, and does
+not start a Worker. The peer must implement R2WP. This mode does not
+provide automatic reconnect; use a fresh port for another context. See
+[the MessagePort example](./typescript.md#connect-over-an-application-owned-messageport).
+
 ## InitOptions
 
 All fields optional. Leave the object off unless you need one of these.
@@ -70,10 +95,11 @@ See [local-dev TLS](./adr/0011-local-dev-webtransport-tls.md) and
 ## Node
 
 ```ts
-new Node(name: string, namespace?: string)
+new Node(name: string, namespace?: string, context?: RclwebContext)
 ```
 
-`namespace` defaults to `""`. Relative names resolve as in rclcpp
+`namespace` defaults to `""`. Omit `context` to use the default connection, or
+use `context.createNode(name, namespace?)`. Relative names resolve as in rclcpp
 (`"chatter"` → `/chatter`, or `/ns/chatter` when the namespace is `/ns`).
 
 | Method | Returns |
