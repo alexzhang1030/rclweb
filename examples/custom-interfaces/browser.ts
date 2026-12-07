@@ -38,10 +38,11 @@ async function main() {
   await init(`ws://${location.hostname}:8794/ws`);
   const node = new Node("browser_external_interfaces");
   const topic = signal<void>();
-  node.createSubscription(types.msg.Envelope, "/rclweb_external/echo", 10, (sample) => {
+  const sub = node.createSubscription(types.msg.Envelope, "/rclweb_external/echo", 10, (sample) => {
     try { assertMessage(sample, "native-topic"); topic.resolve(); } catch (e) { topic.reject(e); }
   });
   const pub = node.createPublisher(types.msg.Envelope, "/rclweb_external/input", 10);
+  await expectAsync(Promise.all([sub.ready(), pub.ready()]), "native topic opens");
   const interval = setInterval(() => pub.publish(message("browser-topic")), 100);
   try { await expectAsync(topic.promise, "browser publication and ROS echo"); } finally { clearInterval(interval); }
 

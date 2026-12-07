@@ -124,16 +124,22 @@
         "gates": [
           "opcodes.128-255"
         ]
+      },
+      "4": {
+        "name": "checked_topic_rihs",
+        "gates": [
+          "native Jazzy verification of a custom Topic OpenChannel REP-2011 identity before attachment"
+        ]
       }
     },
-    "reserved": "0,4-65535",
+    "reserved": "0,5-65535",
     "list_rules": "Unique ascending capability IDs. ServerHello.extension_capabilities is the deterministic intersection of client and server offered sets, sorted ascending unique.",
     "unknown_behavior": "omit_from_intersection"
   },
   "control_extensions": {
     "description": "Future v0 additive control fields outside core keys 1..127 require a registered capability and an additive schema binding.",
     "assigned": {},
-    "reserved_capability_range": "4-65535",
+    "reserved_capability_range": "5-65535",
     "message_key_schema_binding": "Each control_extensions assignment names capability_id, control kind(s), field key range 128..65535, and schema fragment id. Core CDDL remains closed over assigned keys 1..127 until a capability registers additive keys."
   },
   "selected_version_frame": {

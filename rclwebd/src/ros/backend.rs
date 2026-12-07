@@ -32,6 +32,11 @@ pub type GraphTopics = Vec<(String, Vec<String>)>;
 
 #[allow(dead_code)]
 enum Command {
+  VerifyTopicRihs {
+    type_name: String,
+    expected_rihs: String,
+    reply: oneshot::Sender<Result<(), BackendError>>,
+  },
   CreateSubscription {
     spec: ChannelSpec,
     sink: mpsc::Sender<SubscriptionSample>,
@@ -176,6 +181,20 @@ impl RclBackend {
 }
 
 impl RosBackend for RclBackend {
+  async fn verify_topic_rihs(
+    &self,
+    type_name: &str,
+    expected_rihs: &str,
+  ) -> Result<(), BackendError> {
+    let (reply, rx) = oneshot::channel();
+    self.send(Command::VerifyTopicRihs {
+      type_name: type_name.to_owned(),
+      expected_rihs: expected_rihs.to_owned(),
+      reply,
+    })?;
+    Self::await_reply(rx).await?
+  }
+
   async fn create_subscription(
     &self,
     spec: &ChannelSpec,
@@ -693,6 +712,18 @@ impl Worker {
 
   fn handle(&mut self, commands: &std::sync::mpsc::Receiver<Command>, command: Command) {
     match command {
+      Command::VerifyTopicRihs { type_name, expected_rihs, reply } => {
+        let result = match typesupport::topic_rihs(&type_name) {
+          Some(installed) if installed == expected_rihs => Ok(()),
+          Some(_) => Err(BackendError::schema_unavailable(
+            "schema_mismatch: installed ROS topic RIHS differs",
+          )),
+          None => Err(BackendError::schema_unavailable(
+            "schema_unavailable: installed ROS topic RIHS is unavailable",
+          )),
+        };
+        let _ = reply.send(result);
+      }
       Command::CreateSubscription { spec, sink, reply } => {
         let _ = reply.send(self.create_subscription(&spec, sink));
       }

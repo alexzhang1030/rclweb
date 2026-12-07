@@ -18,6 +18,9 @@ const KIND_BOOTSTRAP_ERROR: u8 = 3;
 const UTF8_TEXT_MAX_BYTES: usize = 4096;
 const WIRE_VERSIONS_MAX: usize = 16;
 const CAPABILITY_IDS_MAX: usize = 64;
+/// Native Jazzy topics can refuse a mismatching installed REP-2011 identity.
+pub const CAP_CHECKED_TOPIC_RIHS: u16 = 4;
+
 const CAPABILITY_ID_MIN: u16 = 1;
 const CAPABILITY_ID_MAX: u16 = 65_535;
 

@@ -1,5 +1,4 @@
-/** Opt-in generated catalogs. Only CDR layouts and constructors live here:
- * ROS identities stay in the existing runtime and registry. */
+/** Opt-in generated codec catalogs. Checked topics additionally carry installed Jazzy RIHS. */
 import {
   GENERATED_LAYOUTS, GENERATED_OP_TYPES, GENERATED_TYPE_NAMES,
   createGenerated, type GeneratedLayoutField,
@@ -12,18 +11,22 @@ export type GeneratedSections = Readonly<Partial<Record<
 type GeneratedInterfaceCatalog = {
   layouts: Readonly<Record<string, readonly GeneratedLayoutField[]>>;
   topics: ReadonlySet<string>;
+  topicRihs?: Readonly<Record<string, string>>;
   operations: Readonly<Record<string, GeneratedSections>>;
   create(typeName: string): object | undefined;
 };
 
 const custom = new Map<string, GeneratedInterfaceCatalog>();
 const topics = new Set<string>();
+const topicIdentities = new Map<string, string>();
+const DEMO_RIHS = "RIHS01_" + "a".repeat(64);
 const operations = new Map<string, GeneratedSections>();
 
 /**
  * Register the catalog emitted by your generated module. Only do this for
- * the exact ROS interface package installed in the gateway's sourced prefix:
- * the transport does not negotiate custom schema equality.
+ * the exact ROS interface package installed in the gateway's sourced prefix.
+ * A checked Jazzy catalog supplies an installed ROS identity for every topic;
+ * legacy catalogs supply no identity and do not negotiate schema equality.
  */
 export function registerGeneratedInterfaces(catalog: GeneratedInterfaceCatalog): void {
   const entries = Object.entries(catalog.layouts);
@@ -63,6 +66,17 @@ export function registerGeneratedInterfaces(catalog: GeneratedInterfaceCatalog):
       throw new Error(`missing generated topic layout ${topic}`);
     }
   }
+  const identityEntries = Object.entries(catalog.topicRihs ?? {});
+  if (catalog.topicRihs && identityEntries.length !== catalog.topics.size) {
+    throw new Error("checked Jazzy catalog requires an installed RIHS for every topic");
+  }
+  for (const [topic, hash] of identityEntries) {
+    const existing = topicIdentities.get(topic);
+    if (!catalog.topics.has(topic) || !/^RIHS01_[0-9a-f]{64}$/.test(hash) || hash === DEMO_RIHS
+      || (existing !== undefined && existing !== hash)) {
+      throw new Error(`invalid or conflicting installed Jazzy topic identity ${topic}`);
+    }
+  }
   for (const [parent, sections] of Object.entries(catalog.operations)) {
     if (Object.hasOwn(GENERATED_OP_TYPES, parent) ||
         (operations.has(parent) && operations.get(parent) !== sections)) {
@@ -77,7 +91,12 @@ export function registerGeneratedInterfaces(catalog: GeneratedInterfaceCatalog):
   }
   for (const [name] of entries) custom.set(name, catalog);
   for (const topic of catalog.topics) topics.add(topic);
+  for (const [name, hash] of identityEntries) topicIdentities.set(name, hash);
   for (const [parent, sections] of Object.entries(catalog.operations)) operations.set(parent, sections);
+}
+
+export function expectedTopicRihs(typeName: string): string | undefined {
+  return topicIdentities.get(typeName);
 }
 
 export function hasCustomTopic(typeName: string): boolean {

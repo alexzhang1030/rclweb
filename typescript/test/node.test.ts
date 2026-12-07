@@ -57,6 +57,7 @@ function serveScripted(options: {
   inboundFrame?: Uint8Array;
   onOutboundSample?: (bytes: Uint8Array) => void;
   onClose?: () => void;
+  failOnOpen?: "transport-close" | "stall";
 } = {}) {
   const fixtures = scriptedPeerFixtures();
   let step: "hello" | "ready" | "channel" | "sample" | "done" = "hello";
@@ -88,6 +89,8 @@ function serveScripted(options: {
           return;
         }
         if (step === "channel" && bytes[1] === OPCODE_CONTROL) {
+          if (options.failOnOpen === "transport-close") { ws.terminate(); return; }
+          if (options.failOnOpen === "stall") return;
           step = "sample";
           ws.send(fixtures.channelReady);
           if (options.inboundSample !== false) {
@@ -698,3 +701,28 @@ test("explicit contexts bind their own nodes and close independently of the defa
     defaultPeer.stop(true);
   }
 });
+
+for (const inline of [true, false]) {
+  const fault = inline ? "transport-close" : "stall";
+  test(`Topic ready rejects on ${inline ? "remote transport loss" : "shutdown"} (${inline ? "inline" : "worker"})`, async () => {
+    const server = serveScripted({ failOnOpen: fault });
+    try {
+      await init(`ws://127.0.0.1:${server.port}`, { wasmUrl: pathToFileUrl(wasmPath), inline });
+      const node = new Node("pending_topics");
+      const publisher = node.createPublisher(std_msgs.msg.String, "pending");
+      const subscription = node.createSubscription(std_msgs.msg.String, "pending", 10, () => {
+        throw new Error("failed topic delivered a sample");
+      });
+      const ready = Promise.allSettled([publisher.ready(), subscription.ready()]);
+      if (!inline) await shutdown();
+      for (const outcome of await ready) {
+        expect(outcome.status).toBe("rejected");
+        if (outcome.status === "rejected") {
+          expect(String(outcome.reason)).toMatch(/session closed|websocket error/);
+        }
+      }
+    } finally {
+      server.stop(true);
+    }
+  });
+}

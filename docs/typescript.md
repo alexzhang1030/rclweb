@@ -360,14 +360,30 @@ nested layouts together in the same generated module. Missing codecs,
 conflicting names, invalid fields, invalid CDR, recursive layouts and payloads
 over the custom budgets are rejected. OMG `.idl` input is not supported.
 
-**Same-package contract:** this is explicit opt-in for applications that deploy
-the exact interface definitions used by the browser on the native ROS host.
-The existing row-specific placeholders for non-corpus identities are not a
-proof of schema equality; there is no schema negotiation or installation of
-native ROS interfaces by the browser. Do not enable a catalog from a different
-version of the package. The external-browser acceptance matrix covers
-Jazzy/Fast DDS (J-FT) and Humble/Fast DDS (H-FT) with a host-local native peer.
-It does not qualify other rows or cross-host DDS routes.
+**Checked Jazzy topics:** pass `--checked-jazzy` and generate from the
+interface package **installed by Jazzy's ROS build** (the share directory
+including the generated type-description JSON), not from an unbuilt source
+tree. The checked generator currently requires all nested topic layouts in
+that installed package:
+
+```bash
+npx rcl-web gen --checked-jazzy --package /path/to/install/share/my_interfaces --out src/generated/my_interfaces.ts
+```
+
+The generated topic catalog carries the ROS-produced REP-2011 RIHS.
+Readiness rejects if the gateway lacks native checking, the installed
+identity is unavailable, or the native topic identity differs. Call
+`await subscription.ready()` or `await publisher.ready()` to handle that
+error before delivery or publication. Queued publications do not survive a
+refused open. This mode does not verify custom services or actions and does
+not offer checked Humble opens.
+
+**Legacy same-package contract:** without `--checked-jazzy`, custom catalogs
+use the previous unchecked path. Deploy the exact interface definitions used
+by the browser on the native ROS host. Existing row-specific placeholders
+are not proof of identity, and the browser does not install native interfaces.
+The external-browser acceptance matrix covers Jazzy/Fast DDS (J-FT) and
+Humble/Fast DDS (H-FT) with a host-local peer, not other rows or cross-host DDS.
 
 The packed npm artifact is exercised by the
 [custom interface browser smoke](../examples/custom-interfaces/README.md).

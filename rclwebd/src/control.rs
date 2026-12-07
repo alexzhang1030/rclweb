@@ -11,6 +11,7 @@ use crate::config::{
   MAX_MESSAGE_BYTES_CEILING, MAX_SESSION_BYTES_CEILING, SupportRow,
 };
 use crate::qos::EffectiveQos;
+use rclweb::protocol::bootstrap::CAP_CHECKED_TOPIC_RIHS;
 use rclweb::{
   BufferCapabilities, CborValue, ClientHello, EffectiveLimits, ServerHello, TransportCapabilities,
 };
@@ -87,9 +88,15 @@ pub fn negotiate_server_hello(
         u64::from(MAX_CONTROL_PAYLOAD_BYTES_CEILING),
       ) as u32,
     },
-    // v0.1 negotiates no extension capabilities (resume and
-    // shared_arraybuffer are parked).
-    extension_capabilities: Vec::new(),
+    // Only the native Jazzy adapter can prove an installed ROS RIHS.
+    extension_capabilities: if cfg!(feature = "ros")
+      && config.support_row.ros_distro == "jazzy"
+      && hello.extension_capabilities.contains(&CAP_CHECKED_TOPIC_RIHS)
+    {
+      vec![CAP_CHECKED_TOPIC_RIHS]
+    } else {
+      Vec::new()
+    },
   })
 }
 

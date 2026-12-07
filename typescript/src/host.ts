@@ -342,6 +342,7 @@ export class IoHost {
     qosReliability?: number;
     qosDepth?: number;
     domainId?: number;
+    rihs?: string;
   }): void {
     this.#enqueue({
       type: "command",
@@ -351,6 +352,7 @@ export class IoHost {
         channelId: args.channelId,
         topic: args.topic,
         typeName: args.typeName,
+        rihs: args.rihs,
         qosReliability: args.qosReliability ?? 1,
         qosDepth: args.qosDepth ?? 5,
         domainId: args.domainId ?? 0,
@@ -366,6 +368,7 @@ export class IoHost {
     qosReliability?: number;
     qosDepth?: number;
     domainId?: number;
+    rihs?: string;
   }): void {
     this.#enqueue({
       type: "command",
@@ -375,6 +378,7 @@ export class IoHost {
         channelId: args.channelId,
         topic: args.topic,
         typeName: args.typeName,
+        rihs: args.rihs,
         qosReliability: args.qosReliability ?? 1,
         qosDepth: args.qosDepth ?? 5,
         domainId: args.domainId ?? 0,

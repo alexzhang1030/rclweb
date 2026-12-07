@@ -14,17 +14,23 @@ launching Chromium. In the Humble lane the two native processes use a
 shared-memory-only Fast DDS profile in one container; the browser still talks
 to the gateway over WebSocket. This does not qualify cross-host DDS.
 
+On Jazzy a second browser load uses the same-named interface from an
+independent build with a same-width `int32` → `float32` change. It verifies
+that both stale topic opens reject and that no typed sample is delivered.
+
 For the default Jazzy lane:
 
 ```bash
 docker compose -f docker/compose.r1-e2e.yml up --build --detach custom-interfaces
 CHROMIUM_BIN=/path/to/chrome-headless-shell RCLWEB_CHROME_NO_SANDBOX=1 \
   bun examples/status-monitor/smoke.ts http://127.0.0.1:4174/ --custom-interfaces
+CHROMIUM_BIN=/path/to/chrome-headless-shell RCLWEB_CHROME_NO_SANDBOX=1 \
+  bun examples/status-monitor/smoke.ts http://127.0.0.1:4174/stale/ --custom-interfaces --expect-schema-rejection
 docker compose -f docker/compose.r1-e2e.yml down
 ```
 
 
-For Humble, export both settings before running the same three commands:
+For Humble, export both settings before running the same commands, skipping the Jazzy-only `/stale/` smoke:
 
 ```bash
 export ROS_IMAGE=docker.io/library/ros:humble-ros-base-jammy@sha256:7bea3d9aa2483d3ca34c8e30d921b79273b0913bd7dc64bebf51d082b5d107e4

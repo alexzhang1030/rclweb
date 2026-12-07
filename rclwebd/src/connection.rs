@@ -536,6 +536,24 @@ impl<'a> ConnState<'a> {
       }
     }
 
+    // An explicit RIHS on a Jazzy topic is a request to verify the installed
+    // message. A known demo identity retains legacy behavior; the frozen
+    // Phase 1 registry already owns its topic identities.
+    if self.config.support_row.ros_distro == "jazzy"
+      && matches!(kind, OperationKind::TopicSubscribe | OperationKind::TopicPublish)
+    {
+      let checked = match topic_rihs_to_verify(msg, &type_name) {
+        Ok(Some(expected_rihs)) => backend.verify_topic_rihs(&type_name, expected_rihs).await,
+        Ok(None) => Ok(()),
+        Err(err) => Err(err),
+      };
+      if let Err(err) = checked {
+        let reply = control::channel_ready_error(&correlation, channel_id, err.code, &err.message);
+        self.push_control(outcome, &reply);
+        return;
+      }
+    }
+
     let requested = msg.fields.get(&11).map(RequestedQos::from_wire).unwrap_or_default();
     let effective = resolve_effective(&requested);
     let spec = ChannelSpec {
@@ -1003,6 +1021,41 @@ impl<'a> ConnState<'a> {
       backend.destroy(runtime.entity).await;
     }
   }
+}
+
+fn topic_rihs_to_verify<'m>(
+  msg: &'m ControlMessage<'_>,
+  type_name: &str,
+) -> Result<Option<&'m str>, BackendError> {
+  let unavailable =
+    || BackendError::schema_unavailable("schema_unavailable: Jazzy topic requires a REP-2011 RIHS");
+  let Some(CborValue::Map(identity)) = msg.fields.get(&3) else {
+    return Err(unavailable());
+  };
+  let get = |key| {
+    identity.iter().find_map(|(id, value)| {
+      if *id == key
+        && let CborValue::Text(text) = value
+      {
+        Some(text.as_ref())
+      } else {
+        None
+      }
+    })
+  };
+  let scheme = get(1).ok_or_else(unavailable)?;
+  let expected = get(2).ok_or_else(unavailable)?;
+  if scheme != rclweb::SCHEME_REP2011_RIHS {
+    return Err(unavailable());
+  }
+  if expected == control::RIHS_DEMO {
+    return Ok(None);
+  }
+  let is_frozen_identity = rclweb::schema_identity_for_type(type_name, scheme)
+    .ok()
+    .flatten()
+    .is_some_and(|(_, value)| value == expected);
+  Ok((!is_frozen_identity).then_some(expected))
 }
 
 fn field_uint(msg: &ControlMessage<'_>, key: u64) -> Option<u64> {

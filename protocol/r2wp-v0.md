@@ -556,6 +556,16 @@ Used for:
 
 ACTION_GOAL, ACTION_CANCEL, and ACTION_RESULT (Get Result) are request+response on reliable operation streams. ACTION_FEEDBACK and ACTION_STATUS are one-way; transport follows `effective_action_qos.feedback_topic` and `status_topic` reliability (RELIABLE stream or BEST_EFFORT datagram/sample-scoped stream).
 
+## Checked Jazzy topic identity
+
+Extension capability 4 signals that a gateway can compare a non-placeholder
+`rep2011-rihs` topic identity in OpenChannel with the installed native ROS
+type support before attachment. It does not change any message shape.
+A client requesting this check MUST fail without the negotiated capability;
+the legacy placeholder path does not prove schema agreement. An unavailable
+or mismatching native identity rejects the checked channel with
+`schema_unavailable` (10). The capability does not cover Humble or RPCs.
+
 ## ChannelReady
 
 Success (`allow`/`limited`): MUST include `effective_budgets` (key 12) and `effective_priority` (key 59).

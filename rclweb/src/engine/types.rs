@@ -47,6 +47,17 @@ pub enum AppCommand {
   /// Send Authenticate after ServerHello.
   Authenticate { correlation: [u8; 16], scheme: String, token: Vec<u8> },
   /// Open a TOPIC_SUBSCRIBE channel.
+  OpenCheckedTopic {
+    correlation: [u8; 16],
+    channel_id: u32,
+    topic: String,
+    type_name: String,
+    qos_reliability: u8,
+    qos_depth: u32,
+    domain_id: u8,
+    publish: bool,
+    rihs: String,
+  },
   Subscribe {
     correlation: [u8; 16],
     channel_id: u32,

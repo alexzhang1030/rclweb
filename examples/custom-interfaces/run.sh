@@ -45,7 +45,18 @@ bun run scripts/npm-pack.ts --stage
 archives=("$app"/rcl-web-*.tgz)
 [[ ${#archives[@]} == 1 ]]
 tar -xzf "${archives[0]}" -C "$app"
-bun "$app/package/dist/cli.js" gen --package examples/custom-interfaces/rclweb_external_fixture --out "$app/generated.ts"
+if [[ "$ROS_DISTRO" == jazzy ]]; then
+  bun "$app/package/dist/cli.js" gen --checked-jazzy \
+    --package "$overlay/share/rclweb_external_fixture" --out "$app/generated.ts"
+  if [[ -n "${RCLWEB_CUSTOM_STALE_OVERLAY:-}" ]]; then
+    mkdir -p "$app/stale"
+    bun "$app/package/dist/cli.js" gen --checked-jazzy \
+      --package "$RCLWEB_CUSTOM_STALE_OVERLAY/share/rclweb_external_fixture" --out "$app/stale/generated.ts"
+    cp examples/custom-interfaces/browser-stale.ts "$app/stale/browser.ts"
+  fi
+else
+  bun "$app/package/dist/cli.js" gen --package examples/custom-interfaces/rclweb_external_fixture --out "$app/generated.ts"
+fi
 cp examples/custom-interfaces/browser.ts "$app/browser.ts"
 
 "${RCLWEB_CUSTOM_PYTHON:-python3}" examples/custom-interfaces/native_peer.py & pids+=("$!")

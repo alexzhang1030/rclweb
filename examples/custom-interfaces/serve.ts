@@ -3,23 +3,31 @@ import path from "node:path";
 
 const root = process.argv[2];
 if (!root) throw new Error("pass the fixture app directory");
-const app = await Bun.build({
-  entrypoints: [path.join(root, "browser.ts")],
-  target: "browser",
-  external: ["rcl-web"],
-});
-if (!app.success || !app.outputs[0]) throw new Error(app.logs.join("\n"));
-const script = await app.outputs[0].text();
-const html = `<!doctype html><title>External ROS interfaces smoke</title>
+async function bundle(entry: string): Promise<string> {
+  const app = await Bun.build({ entrypoints: [entry], target: "browser", external: ["rcl-web"] });
+  if (!app.success || !app.outputs[0]) throw new Error(app.logs.join("\n"));
+  return app.outputs[0].text();
+}
+const script = await bundle(path.join(root, "browser.ts"));
+const staleEntry = path.join(root, "stale", "browser.ts");
+const staleScript = await Bun.file(staleEntry).exists() ? await bundle(staleEntry) : null;
+function page(scriptPath: string): Response {
+  const html = `<!doctype html><title>External ROS interfaces smoke</title>
 <script type="importmap">{"imports":{"rcl-web":"/package/dist/index.js"}}</script>
 <p id="state" data-state="starting">Starting external ROS smoke</p><p id="value"></p><p id="count">0</p>
-<script type="module" src="/app.js"></script>`;
+<script type="module" src="${scriptPath}"></script>`;
+  return new Response(html, { headers: { "Content-Type": "text/html" } });
+}
 Bun.serve({
   hostname: process.env.RCLWEB_CUSTOM_BIND ?? "127.0.0.1",
   port: 4174,
   async fetch(request) {
     const url = new URL(request.url);
-    if (url.pathname === "/") return new Response(html, { headers: { "Content-Type": "text/html" } });
+    if (url.pathname === "/") return page("/app.js");
+    if (staleScript !== null && url.pathname === "/stale/") return page("/stale/app.js");
+    if (staleScript !== null && url.pathname === "/stale/app.js") {
+      return new Response(staleScript, { headers: { "Content-Type": "text/javascript" } });
+    }
     if (url.pathname === "/app.js") return new Response(script, { headers: { "Content-Type": "text/javascript" } });
     if (!/^\/package\/(dist\/([A-Za-z0-9_.-]+\/)*[A-Za-z0-9_-]+\.js|wasm\/rclweb\.wasm)$/.test(url.pathname)) {
       return new Response("not found", { status: 404 });

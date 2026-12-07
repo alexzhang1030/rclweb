@@ -238,6 +238,18 @@ pub struct ChannelSpec {
 /// Methods return quickly; the rcl implementation forwards commands to its
 /// dedicated ROS thread and awaits the reply.
 pub trait RosBackend: Send + Sync + 'static {
+  /// Confirm an explicitly supplied Jazzy topic RIHS against the installed
+  /// message type support, before creating any publisher or subscription.
+  fn verify_topic_rihs(
+    &self,
+    _type_name: &str,
+    _expected_rihs: &str,
+  ) -> impl Future<Output = Result<(), BackendError>> + Send {
+    std::future::ready(Err(BackendError::schema_unavailable(
+      "schema_unavailable: installed ROS topic RIHS is unavailable",
+    )))
+  }
+
   /// Create a serialized subscription; samples flow into `sink` tagged with
   /// the channel id.
   fn create_subscription(

@@ -7,7 +7,7 @@ from rclpy.action import ActionServer, CancelResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclweb_external_fixture.action import Watch
-from rclweb_external_fixture.msg import Envelope
+from rclweb_external_fixture.msg import Envelope, Reading
 from rclweb_external_fixture.srv import Scale
 
 
@@ -24,6 +24,12 @@ def main():
     rclpy.init()
     node = rclpy.create_node("external_interfaces_native")
     echoed = node.create_publisher(Envelope, "/rclweb_external/echo", 10)
+
+    sensor = node.create_publisher(Reading, "/rclweb_external/schema_probe", 10)
+    reading = Reading()
+    reading.label = "bench-sensor"
+    reading.count = 1065353216
+    node.create_timer(0.120, lambda: sensor.publish(reading))
 
     def echo(message):
         if valid(message, "browser-topic"):

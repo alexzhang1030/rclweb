@@ -26,6 +26,7 @@ use crate::cdr::{
   CdrEndian, CdrError, CdrReader, CdrWriter, PointCloud2View, decode_point_cloud2,
   encode_point_cloud2_from_sdk_meta,
 };
+use crate::protocol::bootstrap::CAP_CHECKED_TOPIC_RIHS;
 use crate::protocol::bootstrap::{
   BufferCapabilities, ClientHello, RequestedLimits, TransportCapabilities,
 };
@@ -145,6 +146,7 @@ pub struct ClientEngine {
   active_actions: HashMap<u32, ActiveAction>,
   /// Support row from the last SessionReady (`J-FT` until Ready).
   support_row_id: String,
+  checked_topic_rihs: bool,
   started: bool,
   closed: bool,
   last_timer_ms: Option<u64>,
@@ -177,6 +179,7 @@ impl ClientEngine {
       active_services: HashMap::new(),
       active_actions: HashMap::new(),
       support_row_id: "J-FT".to_owned(),
+      checked_topic_rihs: false,
       started: false,
       closed: false,
       last_timer_ms: None,
@@ -300,7 +303,7 @@ impl ClientEngine {
             shared_arraybuffer: false,
           },
           requested_limits: RequestedLimits::default(),
-          extension_capabilities: Vec::new(),
+          extension_capabilities: vec![CAP_CHECKED_TOPIC_RIHS],
         };
         match encode_client_hello(&hello) {
           Ok(bytes) => {
@@ -316,6 +319,31 @@ impl ClientEngine {
         if !self.push_control(&msg, outcome) {
           self.fail(outcome, 1, "authenticate_encode_failed");
         }
+      }
+      AppCommand::OpenCheckedTopic {
+        correlation,
+        channel_id,
+        topic,
+        type_name,
+        qos_reliability,
+        qos_depth,
+        domain_id,
+        publish,
+        rihs,
+      } => {
+        self.open_channel_cmd(
+          correlation,
+          *channel_id,
+          u64::from(*publish),
+          topic,
+          type_name,
+          *qos_reliability,
+          *qos_depth,
+          *domain_id,
+          if *publish { PendingKind::Publish } else { PendingKind::Subscribe },
+          Some(rihs),
+          outcome,
+        );
       }
       AppCommand::Subscribe {
         correlation,
@@ -336,6 +364,7 @@ impl ClientEngine {
           *qos_depth,
           *domain_id,
           PendingKind::Subscribe,
+          None,
           outcome,
         );
       }
@@ -358,6 +387,7 @@ impl ClientEngine {
           *qos_depth,
           *domain_id,
           PendingKind::Publish,
+          None,
           outcome,
         );
       }
@@ -583,13 +613,43 @@ impl ClientEngine {
     qos_depth: u32,
     domain_id: u8,
     kind: PendingKind,
+    rihs: Option<&str>,
     outcome: &mut PollOutcome,
   ) {
     if self.emit_schema_unavailable_if_needed(type_name, channel_id, kind, outcome) {
       return;
     }
+    if let Some(value) = rihs {
+      let failure = if !self.support_row_id.starts_with('J') || !self.checked_topic_rihs {
+        Some("schema_unavailable: gateway does not support checked Jazzy topics")
+      } else if value == control::DEMO_SCHEMA_HASH
+        || crate::types::key::validate_scheme_value(crate::types::SCHEME_REP2011_RIHS, value)
+          .is_err()
+      {
+        Some("schema_unavailable: invalid checked topic RIHS")
+      } else {
+        None
+      };
+      if let Some(message) = failure {
+        let event = if operation_kind == 0 {
+          AppEvent::SubscribeFailed {
+            channel_id,
+            code: WIRE_ERROR_SCHEMA_UNAVAILABLE,
+            message: message.to_owned(),
+          }
+        } else {
+          AppEvent::PublishFailed {
+            channel_id,
+            code: WIRE_ERROR_SCHEMA_UNAVAILABLE,
+            message: message.to_owned(),
+          }
+        };
+        outcome.events.push(event);
+        return;
+      }
+    }
     let depth = if qos_depth == 0 { control::DEFAULT_QOS_DEPTH } else { qos_depth };
-    let msg = open_topic(
+    let msg = control::open_topic_with_rihs(
       correlation,
       channel_id,
       operation_kind,
@@ -599,6 +659,7 @@ impl ClientEngine {
       depth,
       domain_id,
       &self.support_row_id,
+      rihs,
     );
     if !self.push_control(&msg, outcome) {
       self.fail(outcome, 1, "open_channel_encode_failed");
@@ -956,6 +1017,14 @@ impl ClientEngine {
       CONTROL_KIND_SESSION_READY if effects.entered_ready => {
         let support_row = field_text(fields, 8).unwrap_or("J-FT").to_owned();
         self.support_row_id = support_row.clone();
+        self.checked_topic_rihs = match fields.get(&54) {
+          Some(CborValue::Map(caps)) => caps.iter().any(|(key, value)| {
+            *key == 3
+              && matches!(value, CborValue::Array(ids) if
+              ids.contains(&CborValue::Unsigned(u64::from(CAP_CHECKED_TOPIC_RIHS))))
+          }),
+          _ => false,
+        };
         // SessionReady carries served domains as array key 10.
         let domain_id = field_domain(fields).unwrap_or(0);
         let gateway_instance_id = field_text(fields, 7).unwrap_or("").to_owned();

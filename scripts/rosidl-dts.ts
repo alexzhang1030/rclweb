@@ -13,6 +13,7 @@
  *   bun run scripts/rosidl-dts.ts --package path/to/pkg --out out/pkg.d.ts
  *   bun run scripts/rosidl-dts.ts --package path/to/pkg --out out/pkg.ts
  */
+import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { selectInterfaceSection, type RootKind } from "./ros-interface-text.ts";
@@ -214,10 +215,12 @@ Options:
   --root DIR      directory of interface packages
   --out FILE      .ts (runtime classes) or .d.ts (types only)
   --out DIR       one file per package
+  --checked-jazzy read and verify installed Jazzy RIHS metadata for topics
 
 OMG .idl is not accepted. Use the same ROS package to generate the
 TypeScript module and to build the interfaces installed in the gateway.
-The transport does not negotiate custom schema equality.
+Only --checked-jazzy checks custom topic identity at channel open.
+Other custom interfaces still require the same installed package.
 `;
 
 function fail(reason: string): BuildErr {
@@ -367,14 +370,21 @@ async function listFilesWithExt(dir: string, ext: string): Promise<string[]> {
 
 export async function loadPackage(
   dir: string,
+  checkedJazzy = false,
 ): Promise<{ ok: true; pkg: PackageInterfaces } | { ok: false; reason: string }> {
   const abs = path.resolve(dir);
   let name = path.basename(abs);
+  let manifestName: string | undefined;
   try {
     const xml = await readFile(path.join(abs, "package.xml"), "utf8");
-    name = packageNameFromXml(xml) ?? name;
+    manifestName = packageNameFromXml(xml) ?? undefined;
+    name = manifestName ?? name;
   } catch {
     // directory name is the package name
+  }
+
+  if (checkedJazzy && (path.basename(path.dirname(abs)) !== "share" || manifestName !== path.basename(abs))) {
+    return fail("--checked-jazzy requires an installed ROS package at <prefix>/share/<package>");
   }
 
   const messages: MessageDef[] = [];
@@ -437,7 +447,12 @@ export async function loadPackage(
       listFilesWithExt(path.join(abs, "action"), ".idl"),
     ])
   ).flat();
-  if (idlFiles.length > 0) {
+  const convertedIdl = new Set([
+    ...messages.map((def) => path.join(abs, "msg", `${def.shortName}.idl`)),
+    ...services.map((def) => path.join(abs, "srv", `${def.shortName}.idl`)),
+    ...actions.map((def) => path.join(abs, "action", `${def.shortName}.idl`)),
+  ]);
+  if (idlFiles.some((file) => !checkedJazzy || !convertedIdl.has(file))) {
     return {
       ok: false,
       reason: `${abs}: OMG .idl is not accepted; use .msg / .srv / .action`,
@@ -451,11 +466,12 @@ export async function loadPackage(
 
 export async function loadPackages(
   dirs: string[],
+  checkedJazzy = false,
 ): Promise<{ ok: true; packages: PackageInterfaces[] } | { ok: false; reason: string }> {
   const packages: PackageInterfaces[] = [];
   const seen = new Set<string>();
   for (const dir of dirs) {
-    const loaded = await loadPackage(dir);
+    const loaded = await loadPackage(dir, checkedJazzy);
     if (!loaded.ok) return loaded;
     if (seen.has(loaded.pkg.name)) {
       return { ok: false, reason: `duplicate package ${loaded.pkg.name}` };
@@ -1125,7 +1141,11 @@ function emitCatalogDts(packages: IrPackage[]): string {
   ].join("\n");
 }
 
-export function emitTs(packages: IrPackage[], banner = REPO_BANNER): string {
+export function emitTs(
+  packages: IrPackage[],
+  banner = REPO_BANNER,
+  topicRihs?: Readonly<Record<string, string>>,
+): string {
   const classes = topoSortClasses(allClasses(packages));
   const parts = [banner.trimEnd(), ""];
   for (const cls of classes) {
@@ -1145,6 +1165,7 @@ export function emitTs(packages: IrPackage[], banner = REPO_BANNER): string {
     parts.splice(1, 0, 'import { registerGeneratedInterfaces } from "rcl-web";');
     parts.push(
       "const catalog = { layouts: GENERATED_LAYOUTS, topics: GENERATED_MSG_TYPE_NAMES,",
+      ...(topicRihs ? [`  topicRihs: ${JSON.stringify(topicRihs)},`] : []),
       "  operations: GENERATED_OP_TYPES, create: createGenerated };",
       "export function enableGeneratedCodecs(): void {",
       "  registerGeneratedInterfaces(catalog);",
@@ -1177,8 +1198,9 @@ export function emitDts(packages: IrPackage[], banner = REPO_BANNER): string {
 export async function buildFromDirs(
   dirs: string[],
   banner = REPO_BANNER,
+  checkedJazzy = false,
 ): Promise<BuildResult> {
-  const loaded = await loadPackages(dirs);
+  const loaded = await loadPackages(dirs, checkedJazzy);
   if (!loaded.ok) return loaded;
   return buildIr(loaded.packages, banner);
 }
@@ -1188,9 +1210,110 @@ export async function buildProject(root: string): Promise<BuildResult> {
   return buildFromDirs(dirs);
 }
 
+// IDs and container offsets are the Jazzy type_description_interfaces/FieldType contract.
+const ROS_PRIMITIVE_IDS: Readonly<Record<PrimitiveName, number>> = {
+  int8: 2, uint8: 3, int16: 4, uint16: 5, int32: 6, uint32: 7, int64: 8, uint64: 9,
+  // ROS .msg char is a uint8 alias in rosidl_adapter, not the IDL char.
+  float32: 10, float64: 11, char: 3, bool: 15, byte: 16,
+};
+const ROS_CONTAINER_OFFSETS = { none: 0, fixed: 48, bounded: 96, unbounded: 144 } as const;
+const RIHS_PATTERN = /^RIHS01_[0-9a-f]{64}$/;
+const LEGACY_DEMO_RIHS = "RIHS01_" + "a".repeat(64);
+type Hashable = string | number | Hashable[] | { [key: string]: Hashable };
+
+// REP-2011 Jazzy's rosidl_generator_type_description serializes these ordered
+// ASCII keys/names as JSON with ", " and ": " separators and excludes defaults.
+function rihsJson(value: Hashable): string {
+  if (typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(rihsJson).join(", ")}]`;
+  return `{${Object.entries(value).map(([key, field]) => `${JSON.stringify(key)}: ${rihsJson(field)}`).join(", ")}}`;
+}
+
+function expectedRihsField(field: IrLayoutField) {
+  const scalarId = field.kind === "named" ? 1
+    : field.kind === "prim" ? ROS_PRIMITIVE_IDS[field.prim]
+    : (field.bound === undefined ? 17 : 21) + Number(field.wide);
+  const capacity = "size" in field.array ? field.array.size : 0;
+  const stringCapacity = field.kind === "str" ? field.bound ?? 0 : 0;
+  if (!Number.isSafeInteger(capacity) || !Number.isSafeInteger(stringCapacity)) {
+    throw new Error(`unrepresentable ROS bound for ${field.name}`);
+  }
+  return {
+    name: field.name,
+    type: {
+      type_id: scalarId + ROS_CONTAINER_OFFSETS[field.array.kind],
+      capacity,
+      string_capacity: stringCapacity,
+      nested_type_name: field.kind === "named" ? field.typeName : "",
+    },
+  };
+}
+
+async function readCheckedTopicRihs(dir: string, pkg: IrPackage): Promise<Record<string, string>> {
+  if (pkg.messages.length === 0) throw new Error("package has no verifiable topic messages");
+  const messages = new Map(pkg.messages.map((msg) => [msg.typeName, msg]));
+  const describe = (msg: IrClass) => ({ type_name: msg.typeName, fields: msg.layout.map(expectedRihsField) });
+  const identities: Record<string, string> = {};
+  for (const msg of pkg.messages) {
+    const metadataFile = path.join(dir, "msg", `${msg.nsKey}.json`);
+    const metadata = JSON.parse(await readFile(metadataFile, "utf8")) as {
+      type_description_msg?: {
+        type_description?: ReturnType<typeof describe>;
+        referenced_type_descriptions?: ReturnType<typeof describe>[];
+      };
+      type_hashes?: Array<{ type_name?: string; hash_string?: string }>;
+    };
+    const references = new Set<string>();
+    const visit = (owner: IrClass) => {
+      for (const field of owner.layout) {
+        if (field.kind !== "named" || references.has(field.typeName)) continue;
+        const nested = messages.get(field.typeName);
+        if (!nested) throw new Error(`${msg.typeName}: missing source for dependency ${field.typeName}`);
+        references.add(field.typeName);
+        visit(nested);
+      }
+    };
+    visit(msg);
+    const expected = {
+      type_description: describe(msg),
+      referenced_type_descriptions: [...references].sort().map((name) => describe(messages.get(name)!)),
+    };
+    const stripDefaults = (item?: ReturnType<typeof describe>) => ({
+      type_name: item?.type_name,
+      fields: item?.fields?.map((field) => ({
+        name: field.name,
+        type: {
+          type_id: field.type?.type_id,
+          capacity: field.type?.capacity,
+          string_capacity: field.type?.string_capacity,
+          nested_type_name: field.type?.nested_type_name,
+        },
+      })),
+    });
+    const observed = {
+      type_description: stripDefaults(metadata.type_description_msg?.type_description),
+      referenced_type_descriptions: metadata.type_description_msg?.referenced_type_descriptions?.map(stripDefaults),
+    };
+    if (JSON.stringify(expected) !== JSON.stringify(observed)) {
+      throw new Error(`${msg.typeName}: installed ROS type description does not match message layout`);
+    }
+
+    // Bind the installed ROS description to the advertised rosidl hash,
+    // not to a TypeScript-specific fingerprint.
+    const advertised = metadata.type_hashes?.filter((entry) => entry.type_name === msg.typeName);
+    const hash = advertised?.length === 1 ? advertised[0]?.hash_string : undefined;
+    const calculated = `RIHS01_${createHash("sha256").update(rihsJson(expected)).digest("hex")}`;
+    if (!hash || !RIHS_PATTERN.test(hash) || hash === LEGACY_DEMO_RIHS || hash !== calculated) {
+      throw new Error(`${msg.typeName}: invalid installed REP-2011 type hash`);
+    }
+    identities[msg.typeName] = hash;
+  }
+  return identities;
+}
+
 type Cli =
   | { mode: "write" | "check" }
-  | { mode: "emit"; dirs: string[]; root?: string; out: string; runtime: boolean };
+  | { mode: "emit"; dirs: string[]; root?: string; out: string; runtime: boolean; checkedJazzy: boolean };
 
 export function stripGenCommand(args: string[]): string[] {
   return args[0] === "gen" ? args.slice(1) : args;
@@ -1207,6 +1330,7 @@ export function parseCli(args: string[]): { ok: true; cli: Cli } | { ok: false; 
   const dirs: string[] = [];
   let out: string | undefined;
   let runtime = false;
+  let checkedJazzy = false;
   let root: string | undefined;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
@@ -1222,6 +1346,8 @@ export function parseCli(args: string[]): { ok: true; cli: Cli } | { ok: false; 
       const value = args[++i];
       if (!value) return { ok: false, reason: "--out requires a path" };
       out = value;
+    } else if (arg === "--checked-jazzy") {
+      checkedJazzy = true;
     } else if (arg === "--runtime") {
       runtime = true;
     } else if (arg === "--help" || arg === "-h") {
@@ -1238,7 +1364,10 @@ export function parseCli(args: string[]): { ok: true; cli: Cli } | { ok: false; 
   }
   if (!out) return { ok: false, reason: "--out is required with --package or --root" };
   if (out.endsWith(".ts") && !out.endsWith(".d.ts")) runtime = true;
-  return { ok: true, cli: { mode: "emit", dirs, root, out, runtime } };
+  if (checkedJazzy && (root || dirs.length !== 1 || !out.endsWith(".ts") || out.endsWith(".d.ts"))) {
+    return fail("--checked-jazzy requires one --package and an explicit runtime .ts --out");
+  }
+  return { ok: true, cli: { mode: "emit", dirs, root, out, runtime, checkedJazzy } };
 }
 
 export function isDirectoryOut(out: string): boolean {
@@ -1316,12 +1445,23 @@ export async function runCli(args: string[], root = process.cwd()): Promise<numb
     console.error("rosidl_input_invalid: no interface packages found");
     return 1;
   }
-  const built = await buildFromDirs(dirs, USER_BANNER);
+  const built = await buildFromDirs(dirs, USER_BANNER, cli.checkedJazzy);
   if (!built.ok) {
     console.error(`rosidl_input_invalid: ${built.reason}`);
     return 1;
   }
   const outAbs = path.resolve(root, cli.out);
+  if (cli.checkedJazzy) {
+    try {
+      const topicRihs = await readCheckedTopicRihs(dirs[0]!, built.packages[0]!);
+      await writeText(outAbs, emitTs(built.packages, USER_BANNER, topicRihs));
+    } catch (err) {
+      console.error(`rosidl_checked_jazzy: ${err instanceof Error ? err.message : err}`);
+      return 1;
+    }
+    console.log(formatStatusLine(built));
+    return 0;
+  }
   if (isDirectoryOut(cli.out)) {
     const ext = cli.runtime ? ".ts" : ".d.ts";
     for (const pkg of built.packages) {
