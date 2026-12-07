@@ -17,6 +17,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { selectInterfaceSection, type RootKind } from "./ros-interface-text.ts";
+import { humbleBundles, writeHumbleBundles } from "./humble-topic-bundle.ts";
 
 export const PROJECT_PACKAGE_RELS = [
   "typescript/rosidl/action_msgs",
@@ -99,6 +100,7 @@ export type ParsedSection = {
 };
 
 export type MessageDef = {
+  installedSource?: string;
   typeName: string;
   packageName: string;
   shortName: string;
@@ -149,6 +151,7 @@ export type IrLayoutField =
   | { name: string; kind: "named"; typeName: string; array: IrLayoutArray };
 
 export type IrClass = {
+  installedSource?: string;
   className: string;
   nsKey: string;
   typeName: string;
@@ -215,11 +218,13 @@ Options:
   --root DIR      directory of interface packages
   --out FILE      .ts (runtime classes) or .d.ts (types only)
   --out DIR       one file per package
+  --checked-humble derive checked topic identities from an installed Humble build
+  --provision-humble write trusted bundle and native receipt files to a new output directory
   --checked-jazzy read and verify installed Jazzy RIHS metadata for topics
 
 OMG .idl is not accepted. Use the same ROS package to generate the
 TypeScript module and to build the interfaces installed in the gateway.
-Only --checked-jazzy checks custom topic identity at channel open.
+Only --checked-jazzy and --checked-humble check custom topic identity at channel open.
 Other custom interfaces still require the same installed package.
 `;
 
@@ -370,7 +375,7 @@ async function listFilesWithExt(dir: string, ext: string): Promise<string[]> {
 
 export async function loadPackage(
   dir: string,
-  checkedJazzy = false,
+  installed = false,
 ): Promise<{ ok: true; pkg: PackageInterfaces } | { ok: false; reason: string }> {
   const abs = path.resolve(dir);
   let name = path.basename(abs);
@@ -383,8 +388,8 @@ export async function loadPackage(
     // directory name is the package name
   }
 
-  if (checkedJazzy && (path.basename(path.dirname(abs)) !== "share" || manifestName !== path.basename(abs))) {
-    return fail("--checked-jazzy requires an installed ROS package at <prefix>/share/<package>");
+  if (installed && (path.basename(path.dirname(abs)) !== "share" || manifestName !== path.basename(abs))) {
+    return fail("checked generation requires an installed ROS package at <prefix>/share/<package>");
   }
 
   const messages: MessageDef[] = [];
@@ -394,6 +399,7 @@ export async function loadPackage(
     if (!parsed.ok) return { ok: false, reason: `${file}: ${parsed.reason}` };
     const shortName = path.basename(file, ".msg");
     messages.push({
+      ...(installed ? { installedSource: content } : {}),
       typeName: `${name}/msg/${shortName}`,
       packageName: name,
       shortName,
@@ -452,7 +458,7 @@ export async function loadPackage(
     ...services.map((def) => path.join(abs, "srv", `${def.shortName}.idl`)),
     ...actions.map((def) => path.join(abs, "action", `${def.shortName}.idl`)),
   ]);
-  if (idlFiles.some((file) => !checkedJazzy || !convertedIdl.has(file))) {
+  if (idlFiles.some((file) => !installed || !convertedIdl.has(file))) {
     return {
       ok: false,
       reason: `${abs}: OMG .idl is not accepted; use .msg / .srv / .action`,
@@ -466,12 +472,12 @@ export async function loadPackage(
 
 export async function loadPackages(
   dirs: string[],
-  checkedJazzy = false,
+  installed = false,
 ): Promise<{ ok: true; packages: PackageInterfaces[] } | { ok: false; reason: string }> {
   const packages: PackageInterfaces[] = [];
   const seen = new Set<string>();
   for (const dir of dirs) {
-    const loaded = await loadPackage(dir, checkedJazzy);
+    const loaded = await loadPackage(dir, installed);
     if (!loaded.ok) return loaded;
     if (seen.has(loaded.pkg.name)) {
       return { ok: false, reason: `duplicate package ${loaded.pkg.name}` };
@@ -774,7 +780,7 @@ export function buildIr(
         classNames,
       );
       if (!built.ok) return built;
-      messages.push(built.ir);
+      messages.push(msg.installedSource === undefined ? built.ir : { ...built.ir, installedSource: msg.installedSource });
     }
     messages.sort((a, b) => (a.typeName < b.typeName ? -1 : 1));
 
@@ -1145,6 +1151,7 @@ export function emitTs(
   packages: IrPackage[],
   banner = REPO_BANNER,
   topicRihs?: Readonly<Record<string, string>>,
+  topicBundleSha?: Readonly<Record<string, string>>,
 ): string {
   const classes = topoSortClasses(allClasses(packages));
   const parts = [banner.trimEnd(), ""];
@@ -1166,6 +1173,7 @@ export function emitTs(
     parts.push(
       "const catalog = { layouts: GENERATED_LAYOUTS, topics: GENERATED_MSG_TYPE_NAMES,",
       ...(topicRihs ? [`  topicRihs: ${JSON.stringify(topicRihs)},`] : []),
+      ...(topicBundleSha ? [`  topicBundleSha: ${JSON.stringify(topicBundleSha)},`] : []),
       "  operations: GENERATED_OP_TYPES, create: createGenerated };",
       "export function enableGeneratedCodecs(): void {",
       "  registerGeneratedInterfaces(catalog);",
@@ -1198,9 +1206,9 @@ export function emitDts(packages: IrPackage[], banner = REPO_BANNER): string {
 export async function buildFromDirs(
   dirs: string[],
   banner = REPO_BANNER,
-  checkedJazzy = false,
+  installed = false,
 ): Promise<BuildResult> {
-  const loaded = await loadPackages(dirs, checkedJazzy);
+  const loaded = await loadPackages(dirs, installed);
   if (!loaded.ok) return loaded;
   return buildIr(loaded.packages, banner);
 }
@@ -1313,7 +1321,7 @@ async function readCheckedTopicRihs(dir: string, pkg: IrPackage): Promise<Record
 
 type Cli =
   | { mode: "write" | "check" }
-  | { mode: "emit"; dirs: string[]; root?: string; out: string; runtime: boolean; checkedJazzy: boolean };
+  | { mode: "emit"; dirs: string[]; root?: string; out: string; runtime: boolean; checkedJazzy: boolean; humbleMode?: "checked" | "provision" };
 
 export function stripGenCommand(args: string[]): string[] {
   return args[0] === "gen" ? args.slice(1) : args;
@@ -1331,6 +1339,7 @@ export function parseCli(args: string[]): { ok: true; cli: Cli } | { ok: false; 
   let out: string | undefined;
   let runtime = false;
   let checkedJazzy = false;
+  let humbleMode: "checked" | "provision" | undefined;
   let root: string | undefined;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
@@ -1348,6 +1357,9 @@ export function parseCli(args: string[]): { ok: true; cli: Cli } | { ok: false; 
       out = value;
     } else if (arg === "--checked-jazzy") {
       checkedJazzy = true;
+    } else if (arg === "--checked-humble" || arg === "--provision-humble") {
+      if (humbleMode) return fail("choose one Humble deployment mode");
+      humbleMode = arg === "--checked-humble" ? "checked" : "provision";
     } else if (arg === "--runtime") {
       runtime = true;
     } else if (arg === "--help" || arg === "-h") {
@@ -1367,7 +1379,16 @@ export function parseCli(args: string[]): { ok: true; cli: Cli } | { ok: false; 
   if (checkedJazzy && (root || dirs.length !== 1 || !out.endsWith(".ts") || out.endsWith(".d.ts"))) {
     return fail("--checked-jazzy requires one --package and an explicit runtime .ts --out");
   }
-  return { ok: true, cli: { mode: "emit", dirs, root, out, runtime, checkedJazzy } };
+  if (humbleMode && (checkedJazzy || root || dirs.length !== 1)) {
+    return fail("checked/provisioned Humble generation requires one --package and no other checked mode");
+  }
+  if (humbleMode === "checked" && (!out.endsWith(".ts") || out.endsWith(".d.ts"))) {
+    return fail("--checked-humble requires an explicit runtime .ts --out");
+  }
+  if (humbleMode === "provision" && !isDirectoryOut(out)) {
+    return fail("--provision-humble requires an output directory");
+  }
+  return { ok: true, cli: { mode: "emit", dirs, root, out, runtime, checkedJazzy, ...(humbleMode ? { humbleMode } : {}) } };
 }
 
 export function isDirectoryOut(out: string): boolean {
@@ -1445,12 +1466,28 @@ export async function runCli(args: string[], root = process.cwd()): Promise<numb
     console.error("rosidl_input_invalid: no interface packages found");
     return 1;
   }
-  const built = await buildFromDirs(dirs, USER_BANNER, cli.checkedJazzy);
+  const built = await buildFromDirs(dirs, USER_BANNER, cli.checkedJazzy || cli.humbleMode !== undefined);
   if (!built.ok) {
     console.error(`rosidl_input_invalid: ${built.reason}`);
     return 1;
   }
   const outAbs = path.resolve(root, cli.out);
+  if (cli.humbleMode) {
+    try {
+      const deploying = cli.humbleMode === "provision";
+      const artifacts = await humbleBundles(dirs[0]!, built.packages[0]!, deploying);
+      if (deploying) await writeHumbleBundles(outAbs, artifacts);
+      else {
+        const identities = Object.fromEntries(artifacts.bundles.map(({ typeName, sha256 }) => [typeName, sha256]));
+        await writeText(outAbs, emitTs(built.packages, USER_BANNER, undefined, identities));
+      }
+    } catch (err) {
+      console.error(`rosidl_checked_humble: ${err instanceof Error ? err.message : err}`);
+      return 1;
+    }
+    console.log(formatStatusLine(built));
+    return 0;
+  }
   if (cli.checkedJazzy) {
     try {
       const topicRihs = await readCheckedTopicRihs(dirs[0]!, built.packages[0]!);

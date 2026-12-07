@@ -817,6 +817,24 @@ fn h_ft_session_ready_subscribe_emits_humble_open_channel() {
     other => panic!("expected scheme, got {other:?}"),
   };
   assert_eq!(scheme, SCHEME_RCLWEB_SCHEMA_V1);
+
+  let refused = engine.poll(vec![HostEvent::Command(AppCommand::OpenCheckedHumbleTopic {
+    correlation: corr(0xb3),
+    channel_id: 8,
+    topic: "/checked_reading".into(),
+    type_name: "fixture/msg/Reading".into(),
+    qos_reliability: 1,
+    qos_depth: 5,
+    domain_id: 0,
+    publish: false,
+    bundle_sha256: "b".repeat(64),
+  })]);
+  assert!(refused.outbound.is_empty(), "legacy gateway cannot receive a checked OpenChannel");
+  assert!(refused.events.iter().any(|event| matches!(
+    event,
+    AppEvent::SubscribeFailed { channel_id: 8, code: 10, message }
+      if message.contains("does not support checked Humble Fast DDS topics")
+  )));
 }
 
 #[test]

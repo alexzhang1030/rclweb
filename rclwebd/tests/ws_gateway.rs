@@ -210,11 +210,39 @@ async fn publish_channel_forwards_serialized_payloads() {
 
 #[tokio::test]
 async fn checked_jazzy_topics_fail_before_attaching_without_native_proof() {
-  let (addr, backend) = start_gateway().await;
+  assert_checked_topics_require_native_proof(
+    rclwebd::SUPPORT_ROW_J_FT,
+    rclweb::SCHEME_REP2011_RIHS,
+    "RIHS01_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    rclweb::DEMO_SCHEMA_HASH,
+    "schema_unavailable: installed ROS topic RIHS is unavailable",
+  )
+  .await;
+}
+
+#[tokio::test]
+async fn checked_humble_topics_fail_before_attaching_without_deployment_bundle() {
+  assert_checked_topics_require_native_proof(
+    rclwebd::SUPPORT_ROW_H_FT,
+    SCHEME_RCLWEB_SCHEMA_V1,
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    rclweb::DEMO_BUNDLE_HASH,
+    "schema_unavailable: installed ROS topic deployment bundle is unavailable",
+  )
+  .await;
+}
+
+async fn assert_checked_topics_require_native_proof(
+  row: rclwebd::SupportRow,
+  scheme: &str,
+  expected: &str,
+  demo: &str,
+  reason: &str,
+) {
+  let (addr, backend) = start_gateway_with_row(row).await;
   let mut client = TestClient::connect(&addr).await;
-  ready_session(&mut client).await;
+  ready_session_expecting(&mut client, row.id, row.ros_distro, row.rmw_identifier).await;
   let type_name = "std_msgs/msg/String";
-  let expected = "RIHS01_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
   for (channel, operation) in [(3, 0), (4, 1)] {
     client
@@ -226,8 +254,8 @@ async fn checked_jazzy_topics_fail_before_attaching_without_native_proof() {
         type_name,
         1,
         0,
-        "J-FT",
-        rclweb::SCHEME_REP2011_RIHS,
+        row.id,
+        scheme,
         expected,
       ))
       .await;
@@ -241,12 +269,23 @@ async fn checked_jazzy_topics_fail_before_attaching_without_native_proof() {
     };
     let body: BTreeMap<u64, CborValue<'_>> = body.iter().cloned().collect();
     assert_eq!(uint(&body, 48), 10);
-    assert_eq!(text(&body, 51), "schema_unavailable: installed ROS topic RIHS is unavailable");
+    assert_eq!(text(&body, 51), reason);
     assert!(backend.created.lock().unwrap().is_empty());
   }
 
   client
-    .send_control(&TestClient::open_topic_msg(&corr(5), 5, 0, "/unchecked", type_name, 1))
+    .send_control(&TestClient::open_topic_msg_on_row(
+      &corr(5),
+      5,
+      0,
+      "/unchecked",
+      type_name,
+      1,
+      0,
+      row.id,
+      scheme,
+      demo,
+    ))
     .await;
   let (bytes, _) = expect_channel_ready_then_optional_delta(&mut client).await;
   let (kind, fields) = control_fields(&bytes);

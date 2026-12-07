@@ -8,7 +8,7 @@
  * channels. SessionResume stays parked in the v0.1 subset.
  */
 
-import { expectedTopicRihs } from "./generated-codecs.ts";
+import { expectedTopicBundleSha, expectedTopicRihs } from "./generated-codecs.ts";
 import { IoHost } from "./host.ts";
 import {
   isHostLeaseId,
@@ -1205,6 +1205,7 @@ class InlineClient implements RclwebClient {
         topic,
         typeName,
         rihs: expectedTopicRihs(typeName),
+        bundleSha: expectedTopicBundleSha(typeName),
         qosReliability: qos.reliability ?? 1,
         qosDepth: depth,
       });
@@ -1234,6 +1235,7 @@ class InlineClient implements RclwebClient {
         topic,
         typeName,
         rihs: expectedTopicRihs(typeName),
+        bundleSha: expectedTopicBundleSha(typeName),
         qosReliability: qos.reliability ?? 1,
         qosDepth: depth,
       });
@@ -2083,6 +2085,7 @@ class WorkerClient implements RclwebClient {
         channelId,
         correlation: [...corrTag(0xb0 + (channelId & 0x0f))],
         rihs: expectedTopicRihs(typeName),
+        bundleSha: expectedTopicBundleSha(typeName),
         qosReliability: qos.reliability ?? 1,
         qosDepth: qos.depth ?? DEFAULT_QOS_DEPTH,
       } satisfies MainToWorker);
@@ -2121,6 +2124,7 @@ class WorkerClient implements RclwebClient {
         channelId,
         correlation: [...corrTag(0xd0 + (channelId & 0x0f))],
         rihs: expectedTopicRihs(typeName),
+        bundleSha: expectedTopicBundleSha(typeName),
         qosReliability: qos.reliability ?? 1,
         qosDepth: qos.depth ?? DEFAULT_QOS_DEPTH,
       } satisfies MainToWorker);

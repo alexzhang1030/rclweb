@@ -375,10 +375,35 @@ Readiness rejects if the gateway lacks native checking, the installed
 identity is unavailable, or the native topic identity differs. Call
 `await subscription.ready()` or `await publisher.ready()` to handle that
 error before delivery or publication. Queued publications do not survive a
-refused open. This mode does not verify custom services or actions and does
-not offer checked Humble opens.
+refused open. This mode does not verify custom services or actions.
 
-**Legacy same-package contract:** without `--checked-jazzy`, custom catalogs
+**Checked Humble/Fast DDS topics (H-FT):** Humble doesn't provide native RIHS
+for this check. For self-contained custom topic packages, provision a
+recursive bundle and native receipt directly from a fresh ROS installation:
+
+```bash
+npx rcl-web gen --provision-humble --package /robot/install/share/my_interfaces --out /etc/rclweb/bundles
+export RCLWEBD_HUMBLE_SCHEMA_DIR=/etc/rclweb/bundles
+
+npx rcl-web gen --checked-humble --package /app/install/share/my_interfaces --out src/generated/my_interfaces.ts
+```
+
+Build both installations from the intended ROS package. The gateway directory
+is trusted operator data: protect the receipt and installed ROS files from
+writes, provision them from the same build, and restart the gateway after
+replacing that deployment. Don't recreate receipts from mixed or edited
+installations. The gateway checks the canonical recursive bundle, installed
+sources, and artifact hashes against the libraries actually loaded for the
+local native attachment. Missing, stale or inconsistent proof fails before
+attach, surfaced through the same `ready()` promises. A gateway without the
+negotiated checked capability is not a fallback.
+
+Checked H-FT runs on Linux and supports nested dependencies within the same installed package
+only. It verifies the gateway's local native attachment, not the identity of
+every remote DDS peer. Custom service and action identity checking are not
+included.
+
+**Legacy same-package contract:** without a checked flag, custom catalogs
 use the previous unchecked path. Deploy the exact interface definitions used
 by the browser on the native ROS host. Existing row-specific placeholders
 are not proof of identity, and the browser does not install native interfaces.

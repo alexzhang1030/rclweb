@@ -11,7 +11,7 @@ use crate::config::{
   MAX_MESSAGE_BYTES_CEILING, MAX_SESSION_BYTES_CEILING, SupportRow,
 };
 use crate::qos::EffectiveQos;
-use rclweb::protocol::bootstrap::CAP_CHECKED_TOPIC_RIHS;
+use rclweb::protocol::bootstrap::{CAP_CHECKED_TOPIC_BUNDLE, CAP_CHECKED_TOPIC_RIHS};
 use rclweb::{
   BufferCapabilities, CborValue, ClientHello, EffectiveLimits, ServerHello, TransportCapabilities,
 };
@@ -94,6 +94,13 @@ pub fn negotiate_server_hello(
       && hello.extension_capabilities.contains(&CAP_CHECKED_TOPIC_RIHS)
     {
       vec![CAP_CHECKED_TOPIC_RIHS]
+    } else if cfg!(all(feature = "ros", target_os = "linux"))
+      && config.support_row.id == "H-FT"
+      && std::env::var_os("RCLWEBD_HUMBLE_SCHEMA_DIR")
+        .is_some_and(|dir| std::path::Path::new(&dir).is_absolute())
+      && hello.extension_capabilities.contains(&CAP_CHECKED_TOPIC_BUNDLE)
+    {
+      vec![CAP_CHECKED_TOPIC_BUNDLE]
     } else {
       Vec::new()
     },

@@ -58,6 +58,17 @@ pub enum AppCommand {
     publish: bool,
     rihs: String,
   },
+  OpenCheckedHumbleTopic {
+    correlation: [u8; 16],
+    channel_id: u32,
+    topic: String,
+    type_name: String,
+    qos_reliability: u8,
+    qos_depth: u32,
+    domain_id: u8,
+    publish: bool,
+    bundle_sha256: String,
+  },
   Subscribe {
     correlation: [u8; 16],
     channel_id: u32,

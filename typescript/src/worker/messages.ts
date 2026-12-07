@@ -36,6 +36,7 @@ export type MainToWorker =
       topic: string;
       typeName: string;
       rihs?: string;
+      bundleSha?: string;
       channelId: number;
       correlation: number[];
       qosReliability?: number;
@@ -47,6 +48,7 @@ export type MainToWorker =
       topic: string;
       typeName: string;
       rihs?: string;
+      bundleSha?: string;
       channelId: number;
       correlation: number[];
       qosReliability?: number;

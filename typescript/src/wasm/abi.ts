@@ -33,6 +33,7 @@ export const CMD_SEND_ACTION_STATUS = 16;
 export const CMD_SEND_POINT_CLOUD2 = 17;
 export const CMD_SEND_GENERATED = 18;
 export const CMD_OPEN_CHECKED_TOPIC = 19;
+export const CMD_OPEN_CHECKED_HUMBLE_TOPIC = 20;
 
 export const APP_BOOTSTRAP_COMPLETE = 1;
 export const APP_SESSION_READY = 2;
@@ -76,6 +77,7 @@ export type HostCommand =
       qosDepth: number;
       domainId: number;
       rihs?: string;
+      bundleSha?: string;
     }
   | {
       type: "publish";
@@ -87,6 +89,7 @@ export type HostCommand =
       qosDepth: number;
       domainId: number;
       rihs?: string;
+      bundleSha?: string;
     }
   | { type: "sendSample"; channelId: number; stringData: string }
   | {
@@ -381,7 +384,7 @@ type PreparedCommand = {
   scheme?: Uint8Array;
   token?: Uint8Array;
   topic?: Uint8Array;
-  rihs?: Uint8Array;
+  schemaHash?: Uint8Array;
   typeName?: Uint8Array;
   stringData?: Uint8Array;
   name?: Uint8Array;
@@ -399,13 +402,18 @@ function prepareCommand(command: HostCommand): PreparedCommand {
         token: command.token,
       };
     case "subscribe":
-    case "publish":
+    case "publish": {
+      if (command.bundleSha !== undefined && command.rihs !== undefined) {
+        throw new Error("conflicting checked topic identities");
+      }
+      const hash = command.bundleSha ?? command.rihs;
       return {
         cmd: command,
         topic: te.encode(command.topic),
-        rihs: command.rihs === undefined ? undefined : te.encode(command.rihs),
+        schemaHash: hash === undefined ? undefined : te.encode(hash),
         typeName: te.encode(command.typeName),
       };
+    }
     case "sendSample":
       return { cmd: command, stringData: te.encode(command.stringData) };
     case "sendPointCloud2":
@@ -454,7 +462,7 @@ function commandEncodedSize(prepared: PreparedCommand): number {
     case "subscribe":
     case "publish":
       return 4 + 16 + 4 + 4 + 2 + prepared.topic!.length + 2 + prepared.typeName!.length
-        + (prepared.rihs === undefined ? 0 : 3 + prepared.rihs.length);
+        + (prepared.schemaHash === undefined ? 0 : 3 + prepared.schemaHash.length);
     case "sendSample":
       return 4 + 4 + 4 + prepared.stringData!.length;
     case "sendPointCloud2": {
@@ -540,7 +548,8 @@ function writeCommand(out: Uint8Array, offset: number, prepared: PreparedCommand
     }
     case "subscribe":
     case "publish": {
-      out[offset++] = prepared.rihs !== undefined ? CMD_OPEN_CHECKED_TOPIC
+      out[offset++] = command.bundleSha !== undefined ? CMD_OPEN_CHECKED_HUMBLE_TOPIC
+        : prepared.schemaHash !== undefined ? CMD_OPEN_CHECKED_TOPIC
         : command.type === "subscribe" ? CMD_SUBSCRIBE : CMD_PUBLISH;
       out[offset++] = 0;
       out[offset++] = 0;
@@ -558,11 +567,11 @@ function writeCommand(out: Uint8Array, offset: number, prepared: PreparedCommand
       offset = writeU16Into(out, offset, prepared.typeName!.length);
       out.set(prepared.typeName!, offset);
       offset += prepared.typeName!.length;
-      if (prepared.rihs !== undefined) {
+      if (prepared.schemaHash !== undefined) {
         out[offset++] = command.type === "publish" ? 1 : 0;
-        offset = writeU16Into(out, offset, prepared.rihs.length);
-        out.set(prepared.rihs, offset);
-        offset += prepared.rihs.length;
+        offset = writeU16Into(out, offset, prepared.schemaHash.length);
+        out.set(prepared.schemaHash, offset);
+        offset += prepared.schemaHash.length;
       }
       return offset;
     }

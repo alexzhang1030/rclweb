@@ -1,4 +1,4 @@
-/** Opt-in generated codec catalogs. Checked topics additionally carry installed Jazzy RIHS. */
+/** Opt-in generated codec catalogs. Checked topics carry an explicit installed identity. */
 import {
   GENERATED_LAYOUTS, GENERATED_OP_TYPES, GENERATED_TYPE_NAMES,
   createGenerated, type GeneratedLayoutField,
@@ -12,6 +12,7 @@ type GeneratedInterfaceCatalog = {
   layouts: Readonly<Record<string, readonly GeneratedLayoutField[]>>;
   topics: ReadonlySet<string>;
   topicRihs?: Readonly<Record<string, string>>;
+  topicBundleSha?: Readonly<Record<string, string>>;
   operations: Readonly<Record<string, GeneratedSections>>;
   create(typeName: string): object | undefined;
 };
@@ -19,6 +20,8 @@ type GeneratedInterfaceCatalog = {
 const custom = new Map<string, GeneratedInterfaceCatalog>();
 const topics = new Set<string>();
 const topicIdentities = new Map<string, string>();
+const topicBundleIdentities = new Map<string, string>();
+const DEMO_BUNDLE_SHA = "a".repeat(64);
 const DEMO_RIHS = "RIHS01_" + "a".repeat(64);
 const operations = new Map<string, GeneratedSections>();
 
@@ -66,6 +69,20 @@ export function registerGeneratedInterfaces(catalog: GeneratedInterfaceCatalog):
       throw new Error(`missing generated topic layout ${topic}`);
     }
   }
+  if (catalog.topicRihs && catalog.topicBundleSha) {
+    throw new Error("checked catalog must declare one topic identity scheme");
+  }
+  const bundleEntries = Object.entries(catalog.topicBundleSha ?? {});
+  if (catalog.topicBundleSha && (bundleEntries.length === 0 || bundleEntries.length !== catalog.topics.size)) {
+    throw new Error("checked Humble catalog requires a deployed bundle digest for every topic");
+  }
+  for (const [topic, hash] of bundleEntries) {
+    const existing = topicBundleIdentities.get(topic);
+    if (!catalog.topics.has(topic) || !/^[0-9a-f]{64}$/.test(hash) || hash === DEMO_BUNDLE_SHA
+      || (existing !== undefined && existing !== hash)) {
+      throw new Error(`invalid or conflicting deployed Humble topic identity ${topic}`);
+    }
+  }
   const identityEntries = Object.entries(catalog.topicRihs ?? {});
   if (catalog.topicRihs && identityEntries.length !== catalog.topics.size) {
     throw new Error("checked Jazzy catalog requires an installed RIHS for every topic");
@@ -92,11 +109,16 @@ export function registerGeneratedInterfaces(catalog: GeneratedInterfaceCatalog):
   for (const [name] of entries) custom.set(name, catalog);
   for (const topic of catalog.topics) topics.add(topic);
   for (const [name, hash] of identityEntries) topicIdentities.set(name, hash);
+  for (const [name, hash] of bundleEntries) topicBundleIdentities.set(name, hash);
   for (const [parent, sections] of Object.entries(catalog.operations)) operations.set(parent, sections);
 }
 
 export function expectedTopicRihs(typeName: string): string | undefined {
   return topicIdentities.get(typeName);
+}
+
+export function expectedTopicBundleSha(typeName: string): string | undefined {
+  return topicBundleIdentities.get(typeName);
 }
 
 export function hasCustomTopic(typeName: string): boolean {

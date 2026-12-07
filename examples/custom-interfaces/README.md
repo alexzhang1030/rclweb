@@ -14,7 +14,7 @@ launching Chromium. In the Humble lane the two native processes use a
 shared-memory-only Fast DDS profile in one container; the browser still talks
 to the gateway over WebSocket. This does not qualify cross-host DDS.
 
-On Jazzy a second browser load uses the same-named interface from an
+On both rows a second browser load uses the same-named interface from an
 independent build with a same-width `int32` → `float32` change. It verifies
 that both stale topic opens reject and that no typed sample is delivered.
 
@@ -30,7 +30,7 @@ docker compose -f docker/compose.r1-e2e.yml down
 ```
 
 
-For Humble, export both settings before running the same commands, skipping the Jazzy-only `/stale/` smoke:
+For Humble, export both settings before running the same commands:
 
 ```bash
 export ROS_IMAGE=docker.io/library/ros:humble-ros-base-jammy@sha256:7bea3d9aa2483d3ca34c8e30d921b79273b0913bd7dc64bebf51d082b5d107e4

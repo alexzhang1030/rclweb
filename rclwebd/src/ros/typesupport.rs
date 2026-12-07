@@ -336,3 +336,16 @@ pub fn action_type_support(type_name: &str) -> Option<ActionTypeSupport> {
 
 /// Demo types historically linked at build time (readiness / test hints).
 pub const DEMO_TYPES: [&str; 2] = ["std_msgs/msg/String", "sensor_msgs/msg/PointCloud2"];
+
+#[cfg(all(rclwebd_humble_bindings, target_os = "linux"))]
+mod humble_schema;
+
+#[cfg(all(rclwebd_humble_bindings, target_os = "linux"))]
+pub(super) fn topic_bundle_sha(type_name: &str) -> Option<String> {
+  humble_schema::topic_bundle_sha(type_name)
+}
+
+#[cfg(not(all(rclwebd_humble_bindings, target_os = "linux")))]
+pub(super) fn topic_bundle_sha(_type_name: &str) -> Option<String> {
+  None
+}
