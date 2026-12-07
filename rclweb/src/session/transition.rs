@@ -35,6 +35,8 @@ pub const FIELD_BASE_GENERATION: u64 = 24;
 /// Control field key: Error scope (registry: 0 session, 1 channel, 2 operation).
 pub const FIELD_ERROR_SCOPE: u64 = 49;
 
+const SESSION_RESUME_CAPABILITY: u16 = 1;
+
 /// Minimal host-facing effects produced by a successful transition.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionEffects {
@@ -50,6 +52,10 @@ pub struct SessionEffects {
   pub auth_correlation_matched: bool,
   /// Matched OpenChannel ↔ ChannelReady/Error correlation when present.
   pub channel_correlation_matched: bool,
+  /// A negotiated resume request entered its mutually exclusive entry phase.
+  pub resume_requested: bool,
+  /// Correlated SessionResumeResult disposition.
+  pub resume_accepted: Option<bool>,
   /// GraphSnapshot accepted; carries `graph_generation`.
   pub graph_snapshot: Option<u64>,
   /// GraphDelta accepted; carries new `graph_generation`.
@@ -68,8 +74,11 @@ pub struct SessionState {
   pub pending_auth_correlation: Option<Vec<u8>>,
   /// Selected wire version from ServerHello (informational).
   pub selected_wire_version: Option<u8>,
+  resume_offered: bool,
+  resume_negotiated: bool,
   /// Last accepted graph generation (`None` until first GraphSnapshot).
   pub graph_generation: Option<u64>,
+  pub resume_source: Option<(ChannelTable, Option<u64>)>,
 }
 
 impl SessionState {
@@ -81,7 +90,10 @@ impl SessionState {
       channels: ChannelTable::new(),
       pending_auth_correlation: None,
       selected_wire_version: None,
+      resume_offered: false,
+      resume_negotiated: false,
       graph_generation: None,
+      resume_source: None,
     }
   }
 }
@@ -211,7 +223,7 @@ pub fn apply_bootstrap(
 
   let mut effects = SessionEffects::default();
   match record {
-    BootstrapRecord::ClientHello(_) => {
+    BootstrapRecord::ClientHello(hello) => {
       if sender != Role::Client {
         return Err(ProtocolError::protocol_violation_bootstrap("wrong_bootstrap_direction", 0, 9));
       }
@@ -222,6 +234,7 @@ pub fn apply_bootstrap(
           9,
         ));
       }
+      state.resume_offered = hello.extension_capabilities.contains(&SESSION_RESUME_CAPABILITY);
       state.phase = SessionPhase::AwaitServerHello;
       Ok(effects)
     }
@@ -233,6 +246,8 @@ pub fn apply_bootstrap(
         return Err(ProtocolError::protocol_violation_bootstrap("server_hello_out_of_order", 0, 9));
       }
       state.selected_wire_version = Some(hello.selected_wire_version);
+      state.resume_negotiated =
+        state.resume_offered && hello.extension_capabilities.contains(&SESSION_RESUME_CAPABILITY);
       state.phase = SessionPhase::SelectedAwaitAuthenticate;
       effects.entered_selected_plane = true;
       Ok(effects)
@@ -297,8 +312,9 @@ fn apply_control(
 ) -> Result<SessionEffects, ProtocolError> {
   reject_if_wrong_sender(msg.kind, sender)?;
 
-  // Resume kinds: parked without capability 1 → protocol_violation as entry or otherwise.
-  if matches!(msg.kind, CONTROL_KIND_SESSION_RESUME | CONTROL_KIND_SESSION_RESUME_RESULT) {
+  if !state.resume_negotiated
+    && matches!(msg.kind, CONTROL_KIND_SESSION_RESUME | CONTROL_KIND_SESSION_RESUME_RESULT)
+  {
     return Err(ProtocolError::protocol_violation("session_resume_not_enabled", 0, 25));
   }
 
@@ -311,6 +327,8 @@ fn apply_control(
   match msg.kind {
     CONTROL_KIND_AUTHENTICATE => apply_authenticate(state, msg, &mut effects)?,
     CONTROL_KIND_SESSION_READY => apply_session_ready(state, msg, &mut effects)?,
+    CONTROL_KIND_SESSION_RESUME => apply_resume(state, msg, &mut effects)?,
+    CONTROL_KIND_SESSION_RESUME_RESULT => apply_resume_result(state, msg, &mut effects)?,
     CONTROL_KIND_ERROR => apply_error(state, msg, &mut effects)?,
     CONTROL_KIND_OPEN_CHANNEL => apply_open_channel(state, msg, &mut effects)?,
     CONTROL_KIND_CHANNEL_READY => apply_channel_ready(state, msg, &mut effects)?,
@@ -406,6 +424,90 @@ fn apply_session_ready(
   Ok(())
 }
 
+fn apply_resume(
+  state: &mut SessionState,
+  msg: &ControlMessage<'_>,
+  effects: &mut SessionEffects,
+) -> Result<(), ProtocolError> {
+  if state.phase != SessionPhase::SelectedAwaitAuthenticate {
+    return Err(ProtocolError::protocol_violation("session_resume_out_of_order", 0, 25));
+  }
+  let correlation = correlation_vec(msg);
+  if correlation.is_empty() {
+    return Err(ProtocolError::protocol_violation("session_resume_missing_correlation", 0, 25));
+  }
+  state.pending_auth_correlation = Some(correlation);
+  state.phase = SessionPhase::SelectedAwaitResumeResult;
+  effects.resume_requested = true;
+  Ok(())
+}
+
+fn apply_resume_result(
+  state: &mut SessionState,
+  msg: &ControlMessage<'_>,
+  effects: &mut SessionEffects,
+) -> Result<(), ProtocolError> {
+  if state.phase != SessionPhase::SelectedAwaitResumeResult {
+    return Err(ProtocolError::protocol_violation("session_resume_result_out_of_order", 0, 25));
+  }
+  if !correlations_match(state.pending_auth_correlation.as_deref(), &correlation_vec(msg)) {
+    return Err(ProtocolError::protocol_violation("session_resume_correlation_mismatch", 0, 25));
+  }
+  let Some(CborValue::Bool(accepted)) = msg.fields.get(&46) else {
+    return Err(ProtocolError::protocol_violation(
+      "session_resume_result_missing_disposition",
+      0,
+      25,
+    ));
+  };
+  if *accepted {
+    let Some(CborValue::Array(results)) = msg.fields.get(&47) else {
+      return Err(ProtocolError::protocol_violation("session_resume_results_missing", 0, 25));
+    };
+    let mut resumed = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for result in results {
+      let CborValue::Map(fields) = result else {
+        return Err(ProtocolError::protocol_violation("session_resume_channel_invalid", 0, 25));
+      };
+      let uint = |field| {
+        fields.iter().find_map(|(key, val)| {
+          if *key == field
+            && let CborValue::Unsigned(value) = val
+          {
+            Some(*value)
+          } else {
+            None
+          }
+        })
+      };
+      let Some(id) = uint(1).and_then(|raw| u32::try_from(raw).ok()).filter(|id| *id > 0) else {
+        return Err(ProtocolError::protocol_violation("session_resume_channel_invalid", 0, 25));
+      };
+      if !seen.insert(id) {
+        return Err(ProtocolError::protocol_violation("session_resume_duplicate_channel", 0, 25));
+      }
+      if uint(2) == Some(0) {
+        resumed.push(id);
+      }
+    }
+    let Some((source, graph_generation)) = state.resume_source.as_ref() else {
+      return Err(ProtocolError::protocol_violation("session_resume_source_missing", 0, 25));
+    };
+    state.channels = source.resumed_subscriptions(&resumed).ok_or_else(|| {
+      ProtocolError::protocol_violation("session_resume_channel_ineligible", 0, 25)
+    })?;
+    state.graph_generation = *graph_generation;
+  }
+  state.resume_source = None;
+  state.pending_auth_correlation = None;
+  state.phase = if *accepted { SessionPhase::Ready } else { SessionPhase::Failed };
+  effects.entered_ready = *accepted;
+  effects.session_error = !*accepted;
+  effects.resume_accepted = Some(*accepted);
+  Ok(())
+}
+
 fn apply_error(
   state: &mut SessionState,
   msg: &ControlMessage<'_>,
@@ -413,6 +515,19 @@ fn apply_error(
 ) -> Result<(), ProtocolError> {
   // Error is legal after selected-plane entry (not a ready-required kind).
   let response_corr = correlation_vec(msg);
+  if state.phase == SessionPhase::SelectedAwaitResumeResult {
+    if field_uint(msg, FIELD_ERROR_SCOPE) != Some(0)
+      || !correlations_match(state.pending_auth_correlation.as_deref(), &response_corr)
+    {
+      return Err(ProtocolError::protocol_violation("session_resume_error_invalid", 0, 25));
+    }
+    state.pending_auth_correlation = None;
+    state.phase = SessionPhase::Failed;
+    effects.session_error = true;
+    state.resume_source = None;
+    effects.resume_accepted = Some(false);
+    return Ok(());
+  }
   if state.phase == SessionPhase::SelectedAwaitSessionReady {
     if correlations_match(state.pending_auth_correlation.as_deref(), &response_corr) {
       effects.auth_correlation_matched = true;

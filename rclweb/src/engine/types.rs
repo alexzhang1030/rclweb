@@ -44,6 +44,9 @@ pub enum AppCommand {
     /// `binary_wss` so dual-capable peers can AND-negotiate).
     webtransport: bool,
   },
+  /// Start the single reliable-subscription resume profile, or reattach on
+  /// a replacement socket without freeing the previous channel ledger.
+  StartSubscriptionResume { reconnect: bool, correlation: [u8; 16], token: Vec<u8> },
   /// Send Authenticate after ServerHello.
   Authenticate { correlation: [u8; 16], scheme: String, token: Vec<u8> },
   /// Request a topic description matching an advertised native Jazzy RIHS.

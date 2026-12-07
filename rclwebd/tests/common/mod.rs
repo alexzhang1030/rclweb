@@ -14,7 +14,7 @@ use rclweb::{
 };
 use rclwebd::backend::{
   ActionInbound, BackendError, ChannelSpec, EntityId, GraphEndpointInfo, GraphNodeInfo, GraphView,
-  RosBackend, ServiceRequest, SubscriptionSample,
+  RosBackend, ServiceRequest, SubscriptionContinuity, SubscriptionSample,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -33,6 +33,7 @@ struct MockSubscription {
   topic: String,
   type_name: String,
   sink: mpsc::Sender<SubscriptionSample>,
+  continuity: Option<SubscriptionContinuity>,
 }
 
 struct MockService {
@@ -106,10 +107,14 @@ impl MockBackend {
     let Some(subscription) = inner.subscriptions.get(&entity) else {
       return false;
     };
-    subscription
+    let delivered = subscription
       .sink
       .try_send(SubscriptionSample::from_payload(subscription.channel_id, payload))
-      .is_ok()
+      .is_ok();
+    if !delivered && let Some(continuity) = &subscription.continuity {
+      continuity.mark_gap();
+    }
+    delivered
   }
 
   /// Inject a service request toward a ServiceServer entity.
@@ -168,9 +173,27 @@ impl RosBackend for MockBackend {
         topic: spec.topic.clone(),
         type_name: spec.type_name.clone(),
         sink,
+        continuity: None,
       },
     );
     Ok(entity)
+  }
+
+  fn supports_tracked_subscription(&self) -> bool {
+    true
+  }
+
+  async fn create_tracked_subscription(
+    &self,
+    spec: &ChannelSpec,
+    sink: mpsc::Sender<SubscriptionSample>,
+    continuity: SubscriptionContinuity,
+  ) -> Result<EntityId, BackendError> {
+    let id = self.create_subscription(spec, sink).await?;
+    if let Some(subscription) = self.inner.lock().unwrap().subscriptions.get_mut(&id) {
+      subscription.continuity = Some(continuity);
+    }
+    Ok(id)
   }
 
   async fn create_publisher(&self, spec: &ChannelSpec) -> Result<EntityId, BackendError> {

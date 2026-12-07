@@ -63,6 +63,7 @@ export const APP_DYNAMIC_SCHEMA = 24;
 
 export type HostCommand =
   | { type: "start"; transferableArrayBuffer: boolean; webtransport?: boolean }
+  | { type: "startSubscriptionResume"; reconnect: boolean; correlation: Uint8Array; token: Uint8Array }
   | {
       type: "authenticate";
       correlation: Uint8Array;
@@ -461,6 +462,8 @@ function prepareCommand(command: HostCommand): PreparedCommand {
 
 function commandEncodedSize(prepared: PreparedCommand): number {
   switch (prepared.cmd.type) {
+    case "startSubscriptionResume":
+      return 4 + 19 + prepared.cmd.token.length;
     case "start":
       return 4 + 4;
     case "requestDynamicTopicSchema":
@@ -529,6 +532,14 @@ function writeOpidPayload(
 function writeCommand(out: Uint8Array, offset: number, prepared: PreparedCommand): number {
   const command = prepared.cmd;
   switch (command.type) {
+    case "startSubscriptionResume":
+      out.set([40, 0, 0, 0, command.reconnect ? 1 : 0], offset);
+      offset += 5;
+      out.set(command.correlation.subarray(0, 16), offset);
+      offset += 16;
+      offset = writeU16Into(out, offset, command.token.length);
+      out.set(command.token, offset);
+      return offset + command.token.length;
     case "start":
       out[offset++] = CMD_START;
       out[offset++] = 0;
@@ -1734,10 +1745,11 @@ export function pollEngine(
   wasm: WasmExports,
   handle: number,
   events: HostEventInput[],
+  allowFastSample = true,
 ): PollResult {
   // Single-frame ROS_SAMPLE ingest: do not copy the event list or enter wasm.
   if (events.length === 1 && events[0]!.type === "wsBytes") {
-    return pollOneExternalWs(wasm, handle, events[0]!);
+    return pollOneExternalWs(wasm, handle, events[0]!, allowFastSample);
   }
   events = dropHostReleases(events);
   if (events.length === 0) {
@@ -1751,7 +1763,7 @@ export function pollEngine(
   while (i < events.length) {
     const event = events[i]!;
     if (event.type === "wsBytes") {
-      parts.push(pollOneExternalWs(wasm, handle, event));
+      parts.push(pollOneExternalWs(wasm, handle, event, allowFastSample));
       i += 1;
       continue;
     }
@@ -1811,8 +1823,9 @@ function pollOneExternalWs(
   wasm: WasmExports,
   handle: number,
   event: Extract<HostEventInput, { type: "wsBytes" }>,
+  allowFastSample: boolean,
 ): PollResult {
-  if (isCompleteNoExtRosSample(event.bytes)) {
+  if (allowFastSample && isCompleteNoExtRosSample(event.bytes)) {
     return pollSampleHostRetain(handle, event.bytes, R2WP_HEADER_LEN);
   }
   const prefixLen = hostRetainPrefixLen(event.bytes);

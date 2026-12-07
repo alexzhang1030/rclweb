@@ -10,7 +10,7 @@ use super::typesupport::{self, ActionTypeSupport, MessageTypeSupport, ServiceTyp
 use crate::adapter::{AdapterProbe, QueueLimits};
 use crate::backend::{
   ActionInbound, BackendError, ChannelSpec, EntityId, GraphEndpointInfo, GraphNodeInfo, GraphView,
-  RosBackend, ServiceRequest, SubscriptionSample,
+  RosBackend, ServiceRequest, SubscriptionContinuity, SubscriptionSample,
 };
 use crate::config::support_row_from_env;
 use bytes::Bytes;
@@ -49,6 +49,7 @@ enum Command {
   CreateSubscription {
     spec: ChannelSpec,
     sink: mpsc::Sender<SubscriptionSample>,
+    continuity: Option<SubscriptionContinuity>,
     reply: oneshot::Sender<Result<EntityId, BackendError>>,
   },
   CreatePublisher {
@@ -226,7 +227,27 @@ impl RosBackend for RclBackend {
     sink: mpsc::Sender<SubscriptionSample>,
   ) -> Result<EntityId, BackendError> {
     let (reply, rx) = oneshot::channel();
-    self.send(Command::CreateSubscription { spec: spec.clone(), sink, reply })?;
+    self.send(Command::CreateSubscription { spec: spec.clone(), sink, continuity: None, reply })?;
+    Self::await_reply(rx).await?
+  }
+
+  fn supports_tracked_subscription(&self) -> bool {
+    true
+  }
+
+  async fn create_tracked_subscription(
+    &self,
+    spec: &ChannelSpec,
+    sink: mpsc::Sender<SubscriptionSample>,
+    continuity: SubscriptionContinuity,
+  ) -> Result<EntityId, BackendError> {
+    let (reply, rx) = oneshot::channel();
+    self.send(Command::CreateSubscription {
+      spec: spec.clone(),
+      sink,
+      continuity: Some(continuity),
+      reply,
+    })?;
     Self::await_reply(rx).await?
   }
 
@@ -391,6 +412,7 @@ struct SubscriptionEntry {
   channel_id: u32,
   subscription: SerializedSubscription,
   sink: mpsc::Sender<SubscriptionSample>,
+  continuity: Option<SubscriptionContinuity>,
 }
 
 struct ClientEntry {
@@ -773,8 +795,8 @@ impl Worker {
         };
         let _ = reply.send(result);
       }
-      Command::CreateSubscription { spec, sink, reply } => {
-        let _ = reply.send(self.create_subscription(&spec, sink));
+      Command::CreateSubscription { spec, sink, continuity, reply } => {
+        let _ = reply.send(self.create_subscription(&spec, sink, continuity));
       }
       Command::CreatePublisher { spec, reply } => {
         let _ = reply.send(self.create_publisher(&spec));
@@ -902,6 +924,7 @@ impl Worker {
     &mut self,
     spec: &ChannelSpec,
     sink: mpsc::Sender<SubscriptionSample>,
+    continuity: Option<SubscriptionContinuity>,
   ) -> Result<EntityId, BackendError> {
     let Some(msg_ts) = typesupport::message_type_support(&spec.type_name) else {
       return Err(BackendError::new(10, format!("no dynamic typesupport for {}", spec.type_name)));
@@ -915,6 +938,7 @@ impl Worker {
       channel_id: spec.channel_id,
       subscription,
       sink,
+      continuity,
     });
     Ok(entity)
   }
@@ -1192,10 +1216,21 @@ impl Worker {
           Ok(true) => {
             let frame_buf = self.take.steal_prefixed_frame();
             let sample = SubscriptionSample::from_prefixed_buffer(entry.channel_id, frame_buf);
-            let _ = entry.sink.try_send(sample);
+            if let Some(continuity) = &entry.continuity {
+              if sample.frame_buf.capacity() > crate::resume::RETAINED_BYTES
+                || entry.sink.try_send(sample).is_err()
+              {
+                continuity.mark_gap();
+              }
+            } else {
+              let _ = entry.sink.try_send(sample);
+            }
           }
           Ok(false) => break,
           Err(err) => {
+            if let Some(continuity) = &entry.continuity {
+              continuity.mark_gap();
+            }
             eprintln!("rclwebd take failed: {err}");
             break;
           }

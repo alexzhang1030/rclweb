@@ -66,6 +66,16 @@ export type QosOptions = {
 
 export type ConnectOptions = {
   /**
+   * Opt in to one reliable, transient-local, read-only subscription that
+   * may resume on a replacement WebSocket. Called anew on each transport
+   * with the host's existing OIDC token; never saved or sent in a URL.
+   * A resume failure is surfaced instead of silently opening a new channel.
+   */
+  subscriptionResume?: {
+    credential: () => string | Promise<string>;
+    onGap?: (error: Error) => void;
+  };
+  /**
    * When true, run the I/O + wasm host on the calling thread instead of a
    * Worker. Used by bun tests; browsers should leave this false.
    */

@@ -60,6 +60,7 @@ export type HostConnectOptions = {
   serverCertificateHashes?: ServerCertificateHash[];
   fetchLocalDevTls?: boolean;
   localDevTlsOrigin?: string;
+  resumeCredential?: () => string | Promise<string>;
 };
 
 type OutboundSink = {
@@ -100,6 +101,7 @@ export class IoHost {
   #suppressCloseHandler = false;
   #connectOptions: HostConnectOptions = {};
   #telemetryPtr = 0;
+  #resumeTransport = false;
 
   private constructor(wasm: WasmExports, handle: number, callbacks: HostCallbacks) {
     this.#wasm = wasm;
@@ -145,17 +147,41 @@ export class IoHost {
       },
       close: () => ws.close(),
     };
+    const resume = this.#connectOptions.resumeCredential;
     ws.addEventListener("open", () => {
-      this.#enqueue({
-        type: "command",
-        command: {
-          type: "start",
-          transferableArrayBuffer: true,
-          webtransport: false,
-        },
+      if (!resume) {
+        this.#enqueue({
+          type: "command",
+          command: { type: "start", transferableArrayBuffer: true, webtransport: false },
+        });
+        return;
+      }
+      void Promise.resolve().then(resume).then((value) => {
+        if (this.#ws !== ws || this.#disposed || ws.readyState !== WebSocket.OPEN) return;
+        const token = new TextEncoder().encode(value);
+        if (!token.byteLength || token.byteLength > 16_384) {
+          this.#callbacks.onTransportError("subscription resume credential is unavailable");
+          ws.close();
+          return;
+        }
+        this.#enqueue({
+          type: "command",
+          command: {
+            type: "startSubscriptionResume",
+            reconnect: this.#resumeTransport,
+            correlation: crypto.getRandomValues(new Uint8Array(16)),
+            token,
+          },
+        });
+      }).catch(() => {
+        if (this.#ws !== ws || this.#disposed) return;
+        // Never put the provider error, URL parameters, or the token in logs.
+        this.#callbacks.onTransportError("subscription resume credential provider failed");
+        ws.close();
       });
     });
     ws.addEventListener("message", (ev) => {
+      if (this.#ws !== ws || this.#disposed) return;
       const data = ev.data;
       if (!(data instanceof ArrayBuffer)) {
         this.#callbacks.onTransportError("non-binary websocket message");
@@ -164,6 +190,7 @@ export class IoHost {
       this.#ingestWsBytes(new Uint8Array(data));
     });
     ws.addEventListener("error", () => {
+      if (this.#ws !== ws || this.#disposed) return;
       this.#callbacks.onTransportError("websocket error");
     });
     ws.addEventListener("close", () => {
@@ -686,14 +713,18 @@ export class IoHost {
       this.#sink = null;
       this.#closed = false;
       this.#pending = [];
-      if (this.#handle !== 0) {
-        this.#wasm.rclweb_engine_free(this.#handle);
+      if (this.#connectOptions.resumeCredential) {
+        this.#resumeTransport = true;
+      } else {
+        if (this.#handle !== 0) {
+          this.#wasm.rclweb_engine_free(this.#handle);
+        }
+        this.#handle = this.#wasm.rclweb_engine_new();
+        if (this.#handle === 0) {
+          throw new Error("rclweb_engine_new failed on reconnect");
+        }
+        this.#started = false;
       }
-      this.#handle = this.#wasm.rclweb_engine_new();
-      if (this.#handle === 0) {
-        throw new Error("rclweb_engine_new failed on reconnect");
-      }
-      this.#started = false;
       this.connect(url, this.#connectOptions);
     } finally {
       this.#suppressCloseHandler = false;
@@ -744,7 +775,7 @@ export class IoHost {
    */
   #ingestWsBytes(bytes: Uint8Array): void {
     if (this.#disposed || this.#handle === 0) return;
-    if (this.#pending.length === 0) {
+    if (this.#pending.length === 0 && !this.#connectOptions.resumeCredential) {
       const event = tryPinHostSample(this.#handle, bytes);
       if (event) {
         const deliver = this.#callbacks.onSample ?? this.#callbacks.onEvent;
@@ -780,7 +811,7 @@ export class IoHost {
     }
     const batch = this.#pending;
     this.#pending = [];
-    const result = pollEngine(this.#wasm, this.#handle, batch);
+    const result = pollEngine(this.#wasm, this.#handle, batch, !this.#connectOptions.resumeCredential);
     this.#emitTelemetry();
     for (const msg of result.outbound) {
       const sink = this.#sink;
@@ -789,7 +820,7 @@ export class IoHost {
       }
     }
     for (const event of result.events) {
-      if (event.type === "bootstrapComplete" && !this.#started) {
+      if (event.type === "bootstrapComplete" && !this.#started && !this.#connectOptions.resumeCredential) {
         this.#started = true;
         this.#pending.push({
           type: "command",

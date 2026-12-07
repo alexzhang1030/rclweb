@@ -78,6 +78,7 @@ All fields optional. Leave the object off unless you need one of these.
 |---|---|---|
 | `reconnect` | `false` | On transport close, start a new session and re-open channels. In-flight calls reject with `"session reconnected"`. |
 | `reconnectAttempts` | `3` | Cap for `reconnect`. |
+| `subscriptionResume` | omitted | Opt into one authenticated read-only reliable subscription over WebSocket. See [resume profile](./typescript.md#resume-one-read-only-subscription-development). |
 | `transport` | auto | Unset: WebSocket for loopback / `init()`. WebTransport (QUIC) for a remote host on the default ports. A LAN-IP page throws. Set `websocket` to skip QUIC. |
 | `serverCertificateHashes` | — | Local-dev WebTransport hashes (`algorithm: "sha-256"`). |
 | `fetchLocalDevTls` | — | Fetch `{origin}/local-dev/tls` when hashes are omitted. |

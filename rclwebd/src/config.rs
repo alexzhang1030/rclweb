@@ -170,6 +170,8 @@ pub struct GatewayConfig {
   pub auth_mode: crate::auth::AuthMode,
   /// Required when [`Self::auth_mode`] is `Oidc`.
   pub oidc: Option<crate::auth::OidcSettings>,
+  /// Enable the bounded, authenticated subscription-only WS resume profile.
+  pub offer_subscription_resume: bool,
   /// OpenChannel authorization. Default [`crate::acl::AclMode::Off`] admits
   /// every channel (R1–R3). `enforce` is opt-in default-deny.
   pub acl_mode: crate::acl::AclMode,
@@ -204,6 +206,7 @@ impl Default for GatewayConfig {
       webtransport_bind: default_webtransport_bind("127.0.0.1:8794"),
       auth_mode: crate::auth::AuthMode::Off,
       oidc: None,
+      offer_subscription_resume: false,
       acl_mode: crate::acl::AclMode::Off,
       acl: None,
       drain_timeout_secs: 15,

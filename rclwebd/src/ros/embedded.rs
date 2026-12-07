@@ -3,7 +3,8 @@
 use super::RclBackend;
 use crate::backend::BackendError;
 use crate::config::{ActiveTransport, GatewayConfig, support_row_from_env};
-use crate::connection::{Transport, TransportError, run_connection_until};
+use crate::connection::{Transport, TransportError, run_connection_scoped};
+use crate::resume::ResumeRegistry;
 use crate::ws::{WsTransport, gateway_headers};
 use axum::Router;
 use axum::extract::State;
@@ -20,6 +21,7 @@ use tokio::sync::{RwLock, watch};
 struct SessionScope {
   closing: watch::Sender<bool>,
   sessions: RwLock<()>,
+  resume: Option<ResumeRegistry>,
 }
 
 impl SessionScope {
@@ -65,10 +67,11 @@ impl EmbeddedRosRuntime {
     }
     let backend = Arc::new(RclBackend::spawn_named(config.domain_id, node_name)?);
     let (closing, _) = watch::channel(false);
+    let resume = ResumeRegistry::permits(&config).then(ResumeRegistry::default);
     Ok(Self {
       backend: Some(backend),
       config: Arc::new(config),
-      scope: Arc::new(SessionScope { closing, sessions: RwLock::new(()) }),
+      scope: Arc::new(SessionScope { closing, sessions: RwLock::new(()), resume }),
     })
   }
 
@@ -116,12 +119,13 @@ async fn upgrade(ws: WebSocketUpgrade, State(state): State<RouteState>) -> Respo
       return;
     };
     let transport = ScopedTransport { websocket: WsTransport { socket }, closing: closing.clone() };
-    run_connection_until(
+    run_connection_scoped(
       transport,
       backend.as_ref(),
       state.config.as_ref(),
       ActiveTransport::BinaryWebSocket,
       wait_closed(closing),
+      state.scope.resume.as_ref(),
     )
     .await;
   })

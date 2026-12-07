@@ -6,11 +6,12 @@
 
 use crate::backend::RosBackend;
 use crate::config::{ActiveTransport, GatewayConfig};
-use crate::connection::{Transport, TransportError, run_connection};
+use crate::connection::{Transport, TransportError, run_connection_scoped};
 use crate::local_dev_tls::LocalDevTls;
 use crate::ops::{
   OpsState, configz_json, cors_allow_origin, drain_json, livez_json, metrics_text, readyz_json,
 };
+use crate::resume::ResumeRegistry;
 use crate::wt;
 use axum::Router;
 use axum::extract::Request;
@@ -40,6 +41,17 @@ impl<B> Clone for AppState<B> {
       local_dev_tls: self.local_dev_tls.clone(),
       ops: Arc::clone(&self.ops),
     }
+  }
+}
+
+struct SessionRouteState<B> {
+  app: AppState<B>,
+  resume: Option<Arc<ResumeRegistry>>,
+}
+
+impl<B> Clone for SessionRouteState<B> {
+  fn clone(&self) -> Self {
+    Self { app: self.app.clone(), resume: self.resume.clone() }
   }
 }
 
@@ -95,8 +107,10 @@ fn json_response(status: StatusCode, body: String) -> Response {
 
 async fn ws_handler<B: RosBackend>(
   ws: WebSocketUpgrade,
-  State(state): State<AppState<B>>,
+  State(route): State<SessionRouteState<B>>,
 ) -> Response {
+  let state = route.app;
+  let resume = route.resume;
   if state.ops.is_draining() {
     return json_response(
       StatusCode::SERVICE_UNAVAILABLE,
@@ -109,8 +123,15 @@ async fn ws_handler<B: RosBackend>(
   ws.on_upgrade(move |socket| async move {
     let _session = ops.session_guard();
     let transport = WsTransport { socket };
-    run_connection(transport, backend.as_ref(), config.as_ref(), ActiveTransport::BinaryWebSocket)
-      .await;
+    run_connection_scoped(
+      transport,
+      backend.as_ref(),
+      config.as_ref(),
+      ActiveTransport::BinaryWebSocket,
+      std::future::pending(),
+      resume.as_deref(),
+    )
+    .await;
   })
 }
 
@@ -234,7 +255,10 @@ fn apply_ops_headers(config: &GatewayConfig, origin: Option<&str>, response: &mu
 }
 
 fn session_routes<B: RosBackend>(state: AppState<B>) -> Router {
-  Router::new().route("/ws", get(ws_handler::<B>)).with_state(state)
+  let resume = ResumeRegistry::permits(&state.config).then(|| Arc::new(ResumeRegistry::default()));
+  Router::new()
+    .route("/ws", get(ws_handler::<B>))
+    .with_state(SessionRouteState { app: state, resume })
 }
 
 fn operations_routes(state: OperationsRouteState) -> Router {

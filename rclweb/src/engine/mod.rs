@@ -27,7 +27,7 @@ use crate::cdr::{
   encode_point_cloud2_from_sdk_meta,
 };
 use crate::protocol::bootstrap::{
-  BufferCapabilities, ClientHello, RequestedLimits, TransportCapabilities,
+  BootstrapRecord, BufferCapabilities, ClientHello, RequestedLimits, TransportCapabilities,
 };
 use crate::protocol::bootstrap::{
   CAP_CHECKED_TOPIC_BUNDLE, CAP_CHECKED_TOPIC_RIHS, CAP_DYNAMIC_JAZZY_TOPIC,
@@ -36,11 +36,11 @@ use crate::protocol::cbor::CborValue;
 use crate::protocol::control::{
   CONTROL_KIND_CHANNEL_READY, CONTROL_KIND_ERROR, CONTROL_KIND_GRAPH_DELTA,
   CONTROL_KIND_GRAPH_SNAPSHOT, CONTROL_KIND_HEARTBEAT, CONTROL_KIND_SCHEMA_REQUEST,
-  CONTROL_KIND_SCHEMA_RESPONSE, CONTROL_KIND_SESSION_READY,
+  CONTROL_KIND_SCHEMA_RESPONSE, CONTROL_KIND_SESSION_READY, CONTROL_KIND_SESSION_RESUME_RESULT,
 };
 use crate::protocol::extension::{OPERATION_ID_EXTENSION_TYPE, R2wpExtension};
 use crate::protocol::frame::{
-  DecodedFrame, FLAG_ROS_RELIABLE, FRAME_HEADER_LENGTH, FrameOptions, FramePayload,
+  DecodedFrame, FLAG_RETAINED, FLAG_ROS_RELIABLE, FRAME_HEADER_LENGTH, FrameOptions, FramePayload,
   OPCODE_ACTION_CANCEL, OPCODE_ACTION_FEEDBACK, OPCODE_ACTION_GOAL, OPCODE_ACTION_RESULT,
   OPCODE_ACTION_STATUS, OPCODE_CONTROL_CBOR, OPCODE_ROS_SAMPLE, OPCODE_SERVICE_REQUEST,
   OPCODE_SERVICE_RESPONSE, parse_frame_declared, retain_declared_len,
@@ -142,6 +142,62 @@ struct Lease {
   payload_len: usize,
 }
 
+const CAPABILITY_SUBSCRIPTION_RESUME: u16 = 1;
+
+#[derive(Debug)]
+struct ResumeIdentity {
+  session_id: [u8; 32],
+  gateway: String,
+  support_row: String,
+  policy: String,
+  domain: u8,
+  capabilities: crate::protocol::bootstrap::ServerHello,
+}
+
+struct ResumeStart {
+  correlation: [u8; 16],
+  token: Vec<u8>,
+  prior: Option<Session>,
+}
+
+impl std::fmt::Debug for ResumeStart {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("ResumeStart")
+      .field("reattaching", &self.prior.is_some())
+      .finish_non_exhaustive()
+  }
+}
+
+fn resume_capabilities(hello: &crate::protocol::bootstrap::ServerHello) -> CborValue<'static> {
+  let mut transport = vec![
+    (1, CborValue::Bool(hello.transport_capabilities.webtransport_http3)),
+    (2, CborValue::Bool(hello.transport_capabilities.binary_wss)),
+  ];
+  if let Some(size) = hello.transport_capabilities.max_datagram_size {
+    transport.push((3, CborValue::Unsigned(u64::from(size))));
+  }
+  CborValue::Map(vec![
+    (1, CborValue::Map(transport)),
+    (
+      2,
+      CborValue::Map(vec![
+        (1, CborValue::Bool(hello.buffer_capabilities.transferable_arraybuffer)),
+        (2, CborValue::Bool(hello.buffer_capabilities.shared_arraybuffer)),
+      ]),
+    ),
+    (
+      3,
+      CborValue::Array(
+        hello
+          .extension_capabilities
+          .iter()
+          .map(|&cap| CborValue::Unsigned(u64::from(cap)))
+          .collect(),
+      ),
+    ),
+  ])
+}
+
 /// Client-role connection engine.
 #[derive(Debug)]
 pub struct ClientEngine {
@@ -170,6 +226,11 @@ pub struct ClientEngine {
   last_timer_ms: Option<u64>,
   next_heartbeat_ms: Option<u64>,
   heartbeat_counter: u64,
+  resume_start: Option<ResumeStart>,
+  resume_hello: Option<crate::protocol::bootstrap::ServerHello>,
+  resume_identity: Option<ResumeIdentity>,
+  resume_next: u64,
+  resume_history_end: u64,
   telemetry: EngineTelemetry,
 }
 
@@ -207,6 +268,11 @@ impl ClientEngine {
       last_timer_ms: None,
       next_heartbeat_ms: None,
       heartbeat_counter: 0,
+      resume_start: None,
+      resume_hello: None,
+      resume_identity: None,
+      resume_next: 0,
+      resume_history_end: 0,
       telemetry: EngineTelemetry::default(),
     }
   }
@@ -329,11 +395,11 @@ impl ClientEngine {
             shared_arraybuffer: false,
           },
           requested_limits: RequestedLimits::default(),
-          extension_capabilities: vec![
-            CAP_CHECKED_TOPIC_RIHS,
-            CAP_CHECKED_TOPIC_BUNDLE,
-            CAP_DYNAMIC_JAZZY_TOPIC,
-          ],
+          extension_capabilities: if self.resume_start.is_some() {
+            vec![CAPABILITY_SUBSCRIPTION_RESUME, CAP_CHECKED_TOPIC_RIHS, CAP_CHECKED_TOPIC_BUNDLE]
+          } else {
+            vec![CAP_CHECKED_TOPIC_RIHS, CAP_CHECKED_TOPIC_BUNDLE, CAP_DYNAMIC_JAZZY_TOPIC]
+          },
         };
         match encode_client_hello(&hello) {
           Ok(bytes) => {
@@ -343,6 +409,32 @@ impl ClientEngine {
           }
           Err(_) => self.fail(outcome, 1, "client_hello_encode_failed"),
         }
+      }
+      AppCommand::StartSubscriptionResume { reconnect, correlation, token } => {
+        if token.is_empty()
+          || token.len() > 16_384
+          || (*reconnect
+            && (self.resume_identity.is_none()
+              || self.active_subscribes.len() != 1
+              || self.closed
+              || !self.session.phase().is_ready()))
+          || (!*reconnect && self.started)
+        {
+          self.fail(outcome, 26, "resume_session_or_credential_unavailable");
+          return;
+        }
+        let prior =
+          reconnect.then(|| std::mem::replace(&mut self.session, Session::new(Role::Client)));
+        self.started = false;
+        self.control_seq_in = 0;
+        self.control_seq_out = 0;
+        self.next_heartbeat_ms = None;
+        self.resume_start =
+          Some(ResumeStart { correlation: *correlation, token: token.clone(), prior });
+        self.handle_command(
+          &AppCommand::Start { transferable_arraybuffer: true, webtransport: false },
+          outcome,
+        );
       }
       AppCommand::Authenticate { correlation, scheme, token } => {
         let msg = authenticate(correlation, scheme, token);
@@ -832,8 +924,30 @@ impl ClientEngine {
         return;
       }
     }
+    if self.resume_identity.is_some()
+      && (kind != PendingKind::Subscribe
+        || qos_reliability == 2
+        || !self.active_subscribes.is_empty()
+        || !self.pending_opens.is_empty())
+    {
+      let event = if kind == PendingKind::Subscribe {
+        AppEvent::SubscribeFailed {
+          channel_id,
+          code: 12,
+          message: "resume_requires_one_reliable_subscription".into(),
+        }
+      } else {
+        AppEvent::PublishFailed {
+          channel_id,
+          code: 12,
+          message: "resume_requires_read_only".into(),
+        }
+      };
+      outcome.events.push(event);
+      return;
+    }
     let depth = if qos_depth == 0 { control::DEFAULT_QOS_DEPTH } else { qos_depth };
-    let msg = control::open_topic_with_identity(
+    let mut msg = control::open_topic_with_identity(
       correlation,
       channel_id,
       operation_kind,
@@ -845,6 +959,15 @@ impl ClientEngine {
       &self.support_row_id,
       identity,
     );
+    if self.resume_identity.is_some()
+      && let CborValue::Map(fields) = &mut msg
+      && let Some((_, CborValue::Map(qos))) = fields.iter_mut().find(|(field, _)| *field == 11)
+      && let Some(durability) = qos.iter_mut().find(|(field, _)| *field == 2)
+    {
+      durability.1 = CborValue::Unsigned(1);
+      self.resume_next = 0;
+      self.resume_history_end = 0;
+    }
     if !self.push_control(&msg, outcome) {
       self.fail(outcome, 1, "open_channel_encode_failed");
       return;
@@ -1136,6 +1259,72 @@ impl ClientEngine {
     }
     if effects.entered_selected_plane {
       let version = self.session.selected_wire_version().unwrap_or(0);
+      if let Some(start) = self.resume_start.take() {
+        let BootstrapRecord::ServerHello(hello) = record else {
+          self.fail(outcome, 25, "resume_server_hello_missing");
+          return;
+        };
+        if !hello.extension_capabilities.contains(&CAPABILITY_SUBSCRIPTION_RESUME) {
+          self.fail(outcome, 22, "subscription_resume_not_negotiated");
+          return;
+        }
+        if let Some(prior) = start.prior {
+          let Some(identity) = &self.resume_identity else {
+            self.fail(outcome, 26, "resume_identity_unavailable");
+            return;
+          };
+          if identity.capabilities != hello {
+            self.fail(outcome, 17, "resume_gateway_profile_changed");
+            return;
+          }
+          let Some((&id, _)) = self.active_subscribes.iter().next() else {
+            self.fail(outcome, 17, "resume_subscription_unavailable");
+            return;
+          };
+          let Some(graph) = prior.graph_generation() else {
+            self.fail(outcome, 17, "resume_graph_cursor_unavailable");
+            return;
+          };
+          let acknowledgements = self
+            .resume_next
+            .checked_sub(1)
+            .into_iter()
+            .map(|seq| {
+              CborValue::Map(vec![
+                (1, CborValue::Unsigned(u64::from(id))),
+                (2, CborValue::Unsigned(seq)),
+              ])
+            })
+            .collect();
+          let msg = CborValue::Map(vec![
+            (1, CborValue::Unsigned(13)),
+            (2, CborValue::Bytes(Cow::Borrowed(&start.correlation))),
+            (6, CborValue::Unsigned(0)),
+            (7, CborValue::Text(Cow::Owned(identity.gateway.clone()))),
+            (8, CborValue::Text(Cow::Owned(identity.support_row.clone()))),
+            (13, CborValue::Text(Cow::Owned(identity.policy.clone()))),
+            (14, CborValue::Unsigned(graph)),
+            (16, CborValue::Text(Cow::Borrowed("token"))),
+            (17, CborValue::Bytes(Cow::Borrowed(&start.token))),
+            (42, CborValue::Bytes(Cow::Owned(identity.session_id.to_vec()))),
+            (43, CborValue::Unsigned(u64::from(version))),
+            (44, resume_capabilities(&hello)),
+            (45, CborValue::Array(acknowledgements)),
+          ]);
+          if !self.push_control(&msg, outcome) || self.session.prepare_resume_from(&prior).is_err()
+          {
+            self.fail(outcome, 25, "resume_entry_failed");
+          }
+        } else {
+          self.resume_hello = Some(hello);
+          if !self.push_control(&authenticate(&start.correlation, "token", &start.token), outcome) {
+            self.fail(outcome, 25, "resume_authenticate_failed");
+          }
+        }
+        // Do not emit BootstrapComplete: legacy hosts use it to auto-send
+        // anonymous Authenticate, which must never be sent on this profile.
+        return;
+      }
       outcome.events.push(AppEvent::BootstrapComplete { selected_wire_version: version });
     }
   }
@@ -1217,12 +1406,70 @@ impl ClientEngine {
         // SessionReady carries served domains as array key 10.
         let domain_id = field_domain(fields).unwrap_or(0);
         let gateway_instance_id = field_text(fields, 7).unwrap_or("").to_owned();
+        if let Some(hello) = self.resume_hello.take() {
+          let Some(CborValue::Bytes(opaque)) = fields.get(&53) else {
+            self.fail(outcome, 25, "resume_session_id_missing");
+            return;
+          };
+          let (Ok(id), Some(policy)) =
+            (<[u8; 32]>::try_from(opaque.as_ref()), field_text(fields, 13))
+          else {
+            self.fail(outcome, 25, "resume_session_binding_missing");
+            return;
+          };
+          self.resume_identity = Some(ResumeIdentity {
+            session_id: id,
+            gateway: gateway_instance_id.clone(),
+            support_row: support_row.clone(),
+            policy: policy.to_owned(),
+            domain: domain_id,
+            capabilities: hello,
+          });
+        }
         outcome.events.push(AppEvent::SessionReady { support_row, domain_id, gateway_instance_id });
         if let Some(now) = self.last_timer_ms {
           self.next_heartbeat_ms = Some(now.saturating_add(HEARTBEAT_INTERVAL_MS));
         }
       }
       CONTROL_KIND_SCHEMA_RESPONSE => self.complete_dynamic_schema(fields, outcome),
+      CONTROL_KIND_SESSION_RESUME_RESULT => {
+        if effects.resume_accepted != Some(true) {
+          self.fail(outcome, 17, "subscription_resume_rejected_or_gap");
+          return;
+        }
+        let Some(CborValue::Array(results)) = fields.get(&47) else {
+          self.fail(outcome, 25, "resume_result_channels_missing");
+          return;
+        };
+        let [CborValue::Map(entries)] = results.as_slice() else {
+          self.fail(outcome, 17, "resume_subscription_not_restored");
+          return;
+        };
+        let [
+          (1, CborValue::Unsigned(id)),
+          (2, CborValue::Unsigned(0)),
+          (3, CborValue::Unsigned(next)),
+        ] = entries.as_slice()
+        else {
+          self.fail(outcome, 17, "resume_subscription_not_restored");
+          return;
+        };
+        let active = self.active_subscribes.keys().next().copied().map(u64::from);
+        if Some(*id) != active || *next < self.resume_next {
+          self.fail(outcome, 17, "resume_sequence_invalid");
+          return;
+        }
+        self.resume_history_end = *next;
+        if let Some(now) = self.last_timer_ms {
+          self.next_heartbeat_ms = Some(now.saturating_add(HEARTBEAT_INTERVAL_MS));
+        }
+        let identity = self.resume_identity.as_ref().expect("checked resume");
+        outcome.events.push(AppEvent::SessionReady {
+          support_row: identity.support_row.clone(),
+          domain_id: identity.domain,
+          gateway_instance_id: identity.gateway.clone(),
+        });
+      }
       CONTROL_KIND_CHANNEL_READY => {
         let channel_id =
           effects.channel_failed.or_else(|| field_uint(fields, 29).map(|v| v as u32)).unwrap_or(0);
@@ -1374,6 +1621,19 @@ impl ClientEngine {
     if payload_offset.checked_add(payload_len).is_none_or(|end| end > declared_len) {
       self.fail(outcome, 25, "sample_payload_out_of_bounds");
       return;
+    }
+
+    if self.resume_identity.is_some() {
+      let retained = frame.flags & FLAG_RETAINED != 0;
+      if frame.sequence != self.resume_next
+        || frame.flags & FLAG_ROS_RELIABLE == 0
+        || retained != (self.resume_next < self.resume_history_end)
+        || self.resume_next == u64::MAX
+      {
+        self.fail(outcome, 17, "subscription_resume_sequence_gap");
+        return;
+      }
+      self.resume_next += 1;
     }
 
     let string_data = if cfg!(target_arch = "wasm32") {

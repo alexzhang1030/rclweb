@@ -153,6 +153,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => configured,
       }
     },
+    offer_subscription_resume: std::env::var_os("RCLWEBD_SUBSCRIPTION_RESUME")
+      .is_some_and(|value| value == "1"),
     ..GatewayConfig::default()
   };
   if let Ok(id) = std::env::var("RCLWEBD_GATEWAY_INSTANCE_ID") {
