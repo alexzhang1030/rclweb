@@ -29,6 +29,7 @@ export type MainToWorker =
       fetchLocalDevTls?: boolean;
       localDevTlsOrigin?: string;
     }
+  | { type: "requestDynamicTopicSchema"; correlation: number[]; typeName: string; rihs: string }
   | { type: "reconnect"; requestId: number }
   | {
       type: "subscribe";
@@ -36,6 +37,7 @@ export type MainToWorker =
       topic: string;
       typeName: string;
       rihs?: string;
+      rawDynamic?: boolean;
       bundleSha?: string;
       channelId: number;
       correlation: number[];
@@ -300,4 +302,5 @@ export type WorkerToMain =
   | { type: "error"; requestId?: number; message: string }
   | { type: "ack"; requestId: number }
   | { type: "telemetry"; snapshot: EngineTelemetrySnapshot }
+  | { type: "dynamicSchema"; correlation: number[]; data: Uint8Array; message: string }
   | { type: "closed"; requestId?: number };

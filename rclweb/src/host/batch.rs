@@ -47,6 +47,7 @@
 //! - `18` SendGenerated `{ channel_id:u32, type_len:u16, type..., value_len:u32, value... }`
 //! - `19` OpenCheckedTopic: Subscribe fields plus `{ publish:u8, hash_len:u16, hash... }`
 //! - `20` OpenCheckedHumbleTopic: same binary layout, hash is the canonical bundle SHA-256
+//! - `21` RequestDynamicTopicSchema `{ correlation:[u8;16], type_len:u16, type..., rihs_len:u16, rihs... }`
 //!
 //! ## Outbound result (engine → host)
 //!
@@ -90,6 +91,7 @@
 //! - `21` GraphSnapshot `{ generation:u64, nodes_len:u32, nodes_utf8..., endpoints_len:u32, endpoints_utf8... }`
 //! - `22` GraphDelta `{ generation:u64 }`
 //! - `23` OperationCancelled `{ channel_id, code, pad*3, msg_len, msg }`
+//! - `24` DynamicSchema `{ correlation:[u8;16], data_len:u32, data..., msg_len:u32, msg... }`
 
 pub const BATCH_MAGIC: u32 = 0x5243_4C42; // RCLB
 pub const RESULT_MAGIC: u32 = 0x5243_4C52; // RCLR
@@ -122,6 +124,7 @@ pub const CMD_SEND_POINT_CLOUD2: u8 = 17;
 pub const CMD_SEND_GENERATED: u8 = 18;
 pub const CMD_OPEN_CHECKED_TOPIC: u8 = 19;
 pub const CMD_OPEN_CHECKED_HUMBLE_TOPIC: u8 = 20;
+pub const CMD_REQUEST_DYNAMIC_TOPIC_SCHEMA: u8 = 21;
 
 pub const APP_BOOTSTRAP_COMPLETE: u8 = 1;
 pub const APP_SESSION_READY: u8 = 2;
@@ -146,6 +149,7 @@ pub const APP_ACTION_STATUS: u8 = 20;
 pub const APP_GRAPH_SNAPSHOT: u8 = 21;
 pub const APP_GRAPH_DELTA: u8 = 22;
 pub const APP_OPERATION_CANCELLED: u8 = 23;
+pub const APP_DYNAMIC_SCHEMA: u8 = 24;
 
 use crate::engine::{
   AppCommand, AppEvent, HostEvent, OutboundMessage, PollOutcome, ReleasedBuffer,
@@ -254,6 +258,17 @@ fn decode_command(bytes: &[u8], offset: &mut usize, cmd: u8) -> Result<AppComman
       let webtransport = bytes[*offset + 1] != 0;
       *offset += 4;
       Ok(AppCommand::Start { transferable_arraybuffer: transferable, webtransport })
+    }
+    CMD_REQUEST_DYNAMIC_TOPIC_SCHEMA => {
+      if *offset + 16 > bytes.len() {
+        return Err(BatchError::Truncated);
+      }
+      let mut correlation = [0; 16];
+      correlation.copy_from_slice(&bytes[*offset..*offset + 16]);
+      *offset += 16;
+      let type_name = read_u16_string(bytes, offset)?;
+      let rihs = read_u16_string(bytes, offset)?;
+      Ok(AppCommand::RequestDynamicTopicSchema { correlation, type_name, rihs })
     }
     CMD_AUTHENTICATE => {
       if *offset + 16 + 2 > bytes.len() {
@@ -847,6 +862,14 @@ fn encode_app_event(
       out.extend_from_slice(&[APP_GRAPH_DELTA, 0, 0, 0]);
       write_u64(out, *generation);
     }
+    AppEvent::DynamicSchema { correlation, data, message } => {
+      out.extend_from_slice(&[APP_DYNAMIC_SCHEMA, 0, 0, 0]);
+      out.extend_from_slice(correlation);
+      write_u32(out, data.len() as u32);
+      out.extend_from_slice(data);
+      write_u32(out, message.len() as u32);
+      out.extend_from_slice(message.as_bytes());
+    }
     AppEvent::OperationCancelled { channel_id, code, message } => {
       out.extend_from_slice(&[APP_OPERATION_CANCELLED, 0, 0, 0]);
       write_u32(out, *channel_id);
@@ -934,6 +957,14 @@ fn encode_command(out: &mut Vec<u8>, cmd: &AppCommand) {
       out.extend_from_slice(scheme.as_bytes());
       write_u16(out, token.len() as u16);
       out.extend_from_slice(token);
+    }
+    AppCommand::RequestDynamicTopicSchema { correlation, type_name, rihs } => {
+      out.extend_from_slice(&[CMD_REQUEST_DYNAMIC_TOPIC_SCHEMA, 0, 0, 0]);
+      out.extend_from_slice(correlation);
+      write_u16(out, type_name.len() as u16);
+      out.extend_from_slice(type_name.as_bytes());
+      write_u16(out, rihs.len() as u16);
+      out.extend_from_slice(rihs.as_bytes());
     }
     AppCommand::OpenCheckedTopic {
       correlation,

@@ -11,7 +11,9 @@ use crate::config::{
   MAX_MESSAGE_BYTES_CEILING, MAX_SESSION_BYTES_CEILING, SupportRow,
 };
 use crate::qos::EffectiveQos;
-use rclweb::protocol::bootstrap::{CAP_CHECKED_TOPIC_BUNDLE, CAP_CHECKED_TOPIC_RIHS};
+use rclweb::protocol::bootstrap::{
+  CAP_CHECKED_TOPIC_BUNDLE, CAP_CHECKED_TOPIC_RIHS, CAP_DYNAMIC_JAZZY_TOPIC,
+};
 use rclweb::{
   BufferCapabilities, CborValue, ClientHello, EffectiveLimits, ServerHello, TransportCapabilities,
 };
@@ -54,6 +56,26 @@ pub fn negotiate_server_hello(
     requested.unwrap_or(hard).min(hard).min(ceiling)
   };
   let limits = &hello.requested_limits;
+  let mut extension_capabilities = Vec::new();
+  if cfg!(feature = "ros") && config.support_row.ros_distro == "jazzy" {
+    if hello.extension_capabilities.contains(&CAP_CHECKED_TOPIC_RIHS) {
+      extension_capabilities.push(CAP_CHECKED_TOPIC_RIHS);
+    }
+    if hello.extension_capabilities.contains(&CAP_DYNAMIC_JAZZY_TOPIC)
+      && hello.extension_capabilities.contains(&CAP_CHECKED_TOPIC_RIHS)
+      && dynamic_topic_allowlist().is_some()
+    {
+      extension_capabilities.push(CAP_DYNAMIC_JAZZY_TOPIC);
+    }
+  }
+  if cfg!(all(feature = "ros", target_os = "linux"))
+    && config.support_row.id == "H-FT"
+    && std::env::var_os("RCLWEBD_HUMBLE_SCHEMA_DIR")
+      .is_some_and(|dir| std::path::Path::new(&dir).is_absolute())
+    && hello.extension_capabilities.contains(&CAP_CHECKED_TOPIC_BUNDLE)
+  {
+    extension_capabilities.push(CAP_CHECKED_TOPIC_BUNDLE);
+  }
   Ok(ServerHello {
     selected_wire_version: 0,
     transport_capabilities: TransportCapabilities {
@@ -88,23 +110,81 @@ pub fn negotiate_server_hello(
         u64::from(MAX_CONTROL_PAYLOAD_BYTES_CEILING),
       ) as u32,
     },
-    // Only the native Jazzy adapter can prove an installed ROS RIHS.
-    extension_capabilities: if cfg!(feature = "ros")
-      && config.support_row.ros_distro == "jazzy"
-      && hello.extension_capabilities.contains(&CAP_CHECKED_TOPIC_RIHS)
-    {
-      vec![CAP_CHECKED_TOPIC_RIHS]
-    } else if cfg!(all(feature = "ros", target_os = "linux"))
-      && config.support_row.id == "H-FT"
-      && std::env::var_os("RCLWEBD_HUMBLE_SCHEMA_DIR")
-        .is_some_and(|dir| std::path::Path::new(&dir).is_absolute())
-      && hello.extension_capabilities.contains(&CAP_CHECKED_TOPIC_BUNDLE)
-    {
-      vec![CAP_CHECKED_TOPIC_BUNDLE]
-    } else {
-      Vec::new()
-    },
+    extension_capabilities,
   })
+}
+
+pub(crate) const MAX_DYNAMIC_DESCRIPTION_BYTES: usize = 32 * 1024;
+
+pub(crate) fn dynamic_topic_allowlist() -> Option<Vec<String>> {
+  parse_dynamic_topic_allowlist(&std::env::var("RCLWEBD_DYNAMIC_TOPICS").ok()?)
+}
+
+fn parse_dynamic_topic_allowlist(value: &str) -> Option<Vec<String>> {
+  if value.len() > 4096 {
+    return None;
+  }
+  let mut topics = Vec::new();
+  for topic in value.split(',') {
+    let segments = topic.strip_prefix('/')?;
+    if topics.len() == 16
+      || topic.len() > 256
+      || !segments.split('/').all(|segment| {
+        segment.as_bytes().first().is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+          && segment.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+      })
+      || topics.iter().any(|prior| prior == topic)
+    {
+      return None;
+    }
+    topics.push(topic.to_owned());
+  }
+  Some(topics)
+}
+
+pub(crate) fn dynamic_schema_response(
+  row: SupportRow,
+  correlation: &[u8],
+  type_name: &str,
+  identity: &CborValue<'_>,
+  description: Option<&[u8]>,
+) -> CborValue<'static> {
+  // Identity was structurally validated by the protocol parser.
+  let identity = match identity {
+    CborValue::Map(fields) => CborValue::Map(
+      fields
+        .iter()
+        .filter_map(|(key, value)| {
+          if let CborValue::Text(text) = value { Some((*key, text_value(text))) } else { None }
+        })
+        .collect(),
+    ),
+    _ => unreachable!("validated schema identity"),
+  };
+  let mut fields = vec![
+    (1, CborValue::Unsigned(7)),
+    (2, bytes_value(correlation)),
+    (3, identity),
+    (4, text_value(type_name)),
+  ];
+  if let Some(description) = description {
+    fields.extend([
+      (5, CborValue::Unsigned(1)), // CDR1
+      (6, CborValue::Unsigned(0)),
+      (26, bytes_value(description)),
+      (8, text_value(row.id)),
+    ]);
+  } else {
+    fields.push((
+      15,
+      CborValue::Map(vec![
+        (48, CborValue::Unsigned(10)),
+        (49, CborValue::Unsigned(0)),
+        (51, text_value("schema_unavailable: no authorized installed topic description")),
+      ]),
+    ));
+  }
+  CborValue::Map(fields)
 }
 
 fn bytes_value(bytes: &[u8]) -> CborValue<'static> {
@@ -366,14 +446,26 @@ fn graph_node_value(node: &GraphNodeInfo) -> CborValue<'static> {
   CborValue::Map(entries)
 }
 
-fn graph_endpoint_value(endpoint: &GraphEndpointInfo, row: SupportRow) -> CborValue<'static> {
+fn graph_endpoint_value(
+  endpoint: &GraphEndpointInfo,
+  row: SupportRow,
+  rihs: Option<&str>,
+) -> CborValue<'static> {
   let mut entries = vec![
     (56, bytes_value(&pad_id16(&endpoint.id))),
     (55, bytes_value(&pad_id16(&endpoint.node_id))),
     (1, text_value(&endpoint.name)),
     (2, CborValue::Unsigned(u64::from(endpoint.kind))),
     (3, text_value(&endpoint.type_name)),
-    (4, demo_schema_identity(row)),
+    (
+      4,
+      rihs.map_or_else(
+        || demo_schema_identity(row),
+        |hash| {
+          CborValue::Map(vec![(1, text_value(rclweb::SCHEME_REP2011_RIHS)), (2, text_value(hash))])
+        },
+      ),
+    ),
     (5, CborValue::Unsigned(1)),
     (6, CborValue::Unsigned(0)),
   ];
@@ -393,10 +485,24 @@ fn sorted_graph_nodes(view: &GraphView) -> Vec<CborValue<'static>> {
   nodes.iter().map(graph_node_value).collect()
 }
 
-fn sorted_graph_endpoints(view: &GraphView, row: SupportRow) -> Vec<CborValue<'static>> {
+fn sorted_graph_endpoints(
+  view: &GraphView,
+  row: SupportRow,
+  domain_id: u8,
+  claims: &[(String, String, String)],
+) -> Vec<CborValue<'static>> {
   let mut endpoints = view.endpoints.clone();
   endpoints.sort_by_key(|a| pad_id16(&a.id));
-  endpoints.iter().map(|e| graph_endpoint_value(e, row)).collect()
+  endpoints
+    .iter()
+    .map(|e| {
+      let ri = claims.iter().find_map(|(topic, typ, hash)| {
+        (e.kind == 0 && e.domain_id == domain_id && &e.name == topic && &e.type_name == typ)
+          .then_some(hash.as_str())
+      });
+      graph_endpoint_value(e, row, ri)
+    })
+    .collect()
 }
 
 /// GraphSnapshot (kind 3) for the current backend view.
@@ -407,6 +513,16 @@ pub fn graph_snapshot(
   generation: u64,
   view: &GraphView,
 ) -> CborValue<'static> {
+  graph_snapshot_with_rihs(config, correlation, generation, view, &[])
+}
+
+pub(crate) fn graph_snapshot_with_rihs(
+  config: &GatewayConfig,
+  correlation: &[u8],
+  generation: u64,
+  view: &GraphView,
+  claims: &[(String, String, String)],
+) -> CborValue<'static> {
   let row = config.support_row;
   CborValue::Map(vec![
     (1, CborValue::Unsigned(3)),
@@ -415,7 +531,7 @@ pub fn graph_snapshot(
     (7, text_value(&config.gateway_instance_id)),
     (8, text_value(row.id)),
     (22, CborValue::Array(sorted_graph_nodes(view))),
-    (23, CborValue::Array(sorted_graph_endpoints(view, row))),
+    (23, CborValue::Array(sorted_graph_endpoints(view, row, config.domain_id, claims))),
   ])
 }
 
@@ -445,7 +561,7 @@ pub fn graph_delta_add_endpoint(
   endpoint: &GraphEndpointInfo,
   row: SupportRow,
 ) -> CborValue<'static> {
-  CborValue::Map(vec![(1, CborValue::Unsigned(2)), (3, graph_endpoint_value(endpoint, row))])
+  CborValue::Map(vec![(1, CborValue::Unsigned(2)), (3, graph_endpoint_value(endpoint, row, None))])
 }
 
 /// Server Heartbeat (unsolicited; zero correlation).
@@ -547,5 +663,63 @@ mod hello_tests {
         .expect("negotiate");
     assert!(sh.transport_capabilities.webtransport_http3);
     assert!(!sh.transport_capabilities.binary_wss);
+  }
+}
+
+#[cfg(test)]
+mod dynamic_schema_tests {
+  use super::*;
+  use rclweb::{FramePayload, encode_control_frame, parse_frame};
+
+  #[test]
+  fn allowlist_is_exact_bounded_and_fails_closed() {
+    assert_eq!(
+      parse_dynamic_topic_allowlist("/video/image_0,/reading").unwrap(),
+      ["/video/image_0", "/reading"]
+    );
+    for invalid in [
+      "",
+      "public",
+      "/public/*",
+      "/public/**",
+      "/public,,/other",
+      "/a,/a",
+      "/a/../b",
+      "/a/",
+      "/a, /b",
+      "/",
+    ] {
+      assert!(parse_dynamic_topic_allowlist(invalid).is_none(), "{invalid}");
+    }
+    let too_many = (0..17).map(|i| format!("/topic_{i}")).collect::<Vec<_>>().join(",");
+    assert!(parse_dynamic_topic_allowlist(&too_many).is_none());
+  }
+
+  #[test]
+  fn schema_response_success_and_unavailable_preserve_correlation_and_identity() {
+    let row = crate::config::SUPPORT_ROW_J_FT;
+    let correlation = [0x96; 16];
+    let hash = format!("RIHS01_{}", "b".repeat(64));
+    let identity =
+      CborValue::Map(vec![(1, text_value(rclweb::SCHEME_REP2011_RIHS)), (2, text_value(&hash))]);
+    for description in [Some(b"{}".as_slice()), None] {
+      let body =
+        dynamic_schema_response(row, &correlation, "demo/msg/Reading", &identity, description);
+      let bytes = encode_control_frame(0, 1, &body).expect("frame");
+      let frame = parse_frame(&bytes, None).expect("protocol accepts SchemaResponse");
+      let FramePayload::Control(msg) = frame.payload else { panic!("expected SchemaResponse") };
+      assert_eq!(msg.kind, 7);
+      assert_eq!(msg.fields.get(&2), Some(&bytes_value(&correlation)));
+      assert_eq!(msg.fields.get(&3), Some(&identity));
+      if let Some(description) = description {
+        assert_eq!(msg.fields.get(&26), Some(&bytes_value(description)));
+        assert_eq!(msg.fields.get(&8), Some(&text_value("J-FT")));
+      } else {
+        let Some(CborValue::Map(error)) = msg.fields.get(&15) else {
+          panic!("expected unavailable")
+        };
+        assert!(error.contains(&(48, CborValue::Unsigned(10))));
+      }
+    }
   }
 }

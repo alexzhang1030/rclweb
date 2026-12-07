@@ -22,6 +22,8 @@ const CAPABILITY_IDS_MAX: usize = 64;
 pub const CAP_CHECKED_TOPIC_RIHS: u16 = 4;
 /// Provisioned Humble/Fast DDS custom topics can check a native-bound bundle.
 pub const CAP_CHECKED_TOPIC_BUNDLE: u16 = 5;
+/// Read-only discovery of authoritative Jazzy topic descriptions.
+pub const CAP_DYNAMIC_JAZZY_TOPIC: u16 = 6;
 
 const CAPABILITY_ID_MIN: u16 = 1;
 const CAPABILITY_ID_MAX: u16 = 65_535;

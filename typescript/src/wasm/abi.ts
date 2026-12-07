@@ -34,6 +34,7 @@ export const CMD_SEND_POINT_CLOUD2 = 17;
 export const CMD_SEND_GENERATED = 18;
 export const CMD_OPEN_CHECKED_TOPIC = 19;
 export const CMD_OPEN_CHECKED_HUMBLE_TOPIC = 20;
+export const CMD_REQUEST_DYNAMIC_TOPIC_SCHEMA = 21;
 
 export const APP_BOOTSTRAP_COMPLETE = 1;
 export const APP_SESSION_READY = 2;
@@ -58,6 +59,7 @@ export const APP_ACTION_STATUS = 20;
 export const APP_GRAPH_SNAPSHOT = 21;
 export const APP_GRAPH_DELTA = 22;
 export const APP_OPERATION_CANCELLED = 23;
+export const APP_DYNAMIC_SCHEMA = 24;
 
 export type HostCommand =
   | { type: "start"; transferableArrayBuffer: boolean; webtransport?: boolean }
@@ -169,6 +171,7 @@ export type HostCommand =
       status: Uint8Array;
     }
   | { type: "unsubscribe"; correlation: Uint8Array; channelId: number }
+  | { type: "requestDynamicTopicSchema"; correlation: Uint8Array; typeName: string; rihs: string }
   | { type: "close" };
 
 export type HostEventInput =
@@ -191,6 +194,7 @@ export type SampleAppEvent = {
 };
 
 export type AppEvent =
+  | { type: "dynamicSchema"; correlation: Uint8Array; data: Uint8Array; message: string }
   | { type: "bootstrapComplete"; selectedWireVersion: number }
   | {
       type: "sessionReady";
@@ -395,6 +399,8 @@ type PreparedCommand = {
 
 function prepareCommand(command: HostCommand): PreparedCommand {
   switch (command.type) {
+    case "requestDynamicTopicSchema":
+      return { cmd: command, typeName: te.encode(command.typeName), schemaHash: te.encode(command.rihs) };
     case "authenticate":
       return {
         cmd: command,
@@ -457,6 +463,8 @@ function commandEncodedSize(prepared: PreparedCommand): number {
   switch (prepared.cmd.type) {
     case "start":
       return 4 + 4;
+    case "requestDynamicTopicSchema":
+      return 4 + 16 + 2 + prepared.typeName!.length + 2 + prepared.schemaHash!.length;
     case "authenticate":
       return 4 + 16 + 2 + prepared.scheme!.length + 2 + prepared.token!.length;
     case "subscribe":
@@ -531,6 +539,16 @@ function writeCommand(out: Uint8Array, offset: number, prepared: PreparedCommand
       out[offset++] = 0;
       out[offset++] = 0;
       return offset;
+    case "requestDynamicTopicSchema": {
+      out[offset++] = CMD_REQUEST_DYNAMIC_TOPIC_SCHEMA;
+      out[offset++] = 0; out[offset++] = 0; out[offset++] = 0;
+      out.set(command.correlation, offset); offset += 16;
+      offset = writeU16Into(out, offset, prepared.typeName!.length);
+      out.set(prepared.typeName!, offset); offset += prepared.typeName!.length;
+      offset = writeU16Into(out, offset, prepared.schemaHash!.length);
+      out.set(prepared.schemaHash!, offset); offset += prepared.schemaHash!.length;
+      return offset;
+    }
     case "authenticate": {
       out[offset++] = CMD_AUTHENTICATE;
       out[offset++] = 0;
@@ -1108,6 +1126,15 @@ export function decodePollResult(bytes: Uint8Array): PollResult {
     const kind = bytes[offset]!;
     offset += 4;
     switch (kind) {
+      case APP_DYNAMIC_SCHEMA: {
+        const correlation = bytes.slice(offset, offset + 16); offset += 16;
+        const len = readU32(bytes, offset); offset += 4;
+        const data = bytes.slice(offset, offset + len); offset += len;
+        const messageLen = readU32(bytes, offset); offset += 4;
+        const message = td.decode(bytes.subarray(offset, offset + messageLen)); offset += messageLen;
+        events.push({ type: "dynamicSchema", correlation, data, message });
+        break;
+      }
       case APP_BOOTSTRAP_COMPLETE: {
         const selectedWireVersion = bytes[offset]!;
         offset += 4;

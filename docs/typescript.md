@@ -413,6 +413,32 @@ Humble/Fast DDS (H-FT) with a host-local peer, not other rows or cross-host DDS.
 The packed npm artifact is exercised by the
 [custom interface browser smoke](../examples/custom-interfaces/README.md).
 
+## Read an unknown Jazzy topic
+
+An operator can set `RCLWEBD_DYNAMIC_TOPICS=/sensors/reading` to expose native
+schemas for exact topic names on a Jazzy gateway. Existing domain and subscribe
+ACL checks still apply. On HTTPS or localhost, the stock SDK can decode a
+listed topic without a generated module:
+
+```ts
+await init();
+const node = new Node("sensor_ui");
+const reading = await node.subscribeDiscovered("/sensors/reading", (fields) => {
+  console.log(fields);
+});
+await reading.destroy();
+```
+
+The browser verifies the native REP-2011 identity, then opens a checked
+subscription. Descriptions are bounded data, not downloaded code. Unsupported
+layouts, ambiguous or unlisted topics, and older gateways fail without
+falling back to an unchecked subscription. Discovered channels do not reopen
+automatically after reconnect; rediscover to get the new gateway's identity.
+This checks the native schema at the gateway, not each remote DDS publisher.
+
+Discovery is read-only and Jazzy-only. Generated definitions remain available
+for application-specific types, publishing, services and actions.
+
 ## Public vs internal
 
 | Import | Use |

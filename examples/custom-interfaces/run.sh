@@ -68,6 +68,10 @@ else
   bun "$cli" gen --package examples/custom-interfaces/rclweb_external_fixture --out "$app/generated.ts"
 fi
 cp examples/custom-interfaces/browser.ts "$app/browser.ts"
+if [[ "$ROS_DISTRO" == jazzy ]]; then
+  export RCLWEBD_DYNAMIC_TOPICS=/rclweb_external/discovered_reading
+  cp examples/custom-interfaces/browser-discover.ts "$app/browser-discover.ts"
+fi
 
 "${RCLWEB_CUSTOM_PYTHON:-python3}" examples/custom-interfaces/native_peer.py & pids+=("$!")
 RCLWEBD_BIND="${RCLWEB_CUSTOM_BIND:-127.0.0.1}:8794" \

@@ -31,6 +31,14 @@ def main():
     reading.count = 1065353216
     node.create_timer(0.120, lambda: sensor.publish(reading))
 
+    discoverable = node.create_publisher(Envelope, "/rclweb_external/discovered_reading", 10)
+    sample = Envelope()
+    sample.reading.label = "discovered-sensor"
+    sample.reading.count = 37
+    sample.reading.flags = [3, 1, 4]
+    sample.vector = [1.5, -2.25]
+    node.create_timer(0.12, lambda: discoverable.publish(sample))
+
     def echo(message):
         if valid(message, "browser-topic"):
             message.reading.label = "native-topic"
