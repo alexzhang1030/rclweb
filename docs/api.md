@@ -67,7 +67,11 @@ For an application-owned connection, `MessagePortContextOptions` supplies
 `{ port: MessagePort, wasmBytes: ArrayBuffer }`. The context uses the
 given port and Wasm on the calling thread, never fetches a URL, and does
 not start a Worker. The peer must implement R2WP. This mode does not
-provide automatic reconnect; use a fresh port for another context. See
+provide automatic reconnect; use a fresh port for another context.
+An optional `signal: AbortSignal` cancels bootstrap, not a ready session.
+If it is already aborted, the call rejects without taking the port;
+an abort after the port is claimed rejects with `signal.reason` and
+closes that endpoint. Once ready, use `shutdown()`. See
 [the MessagePort example](./typescript.md#connect-over-an-application-owned-messageport).
 
 ## InitOptions

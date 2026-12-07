@@ -627,11 +627,13 @@ class InlineClient implements RclwebClient {
   static async createOffline(
     wasmBytes: ArrayBuffer,
     onTransportError: (message: string) => void = () => {},
+    onSessionReady?: () => void,
   ): Promise<InlineClient> {
     let client!: InlineClient;
     const host = await IoHost.create(wasmBytes, {
       onEvent(event) {
         client.#onEvent(event);
+        if (event.type === "sessionReady") onSessionReady?.();
       },
       onSample(event) {
         client.#deliverSample(event);
@@ -646,37 +648,62 @@ class InlineClient implements RclwebClient {
     return client;
   }
 
-  static async createForMessagePort(
+  static createForMessagePort(
     port: MessagePort,
     wasmBytes: ArrayBuffer,
+    signal?: AbortSignal,
   ): Promise<InlineClient> {
-    let rejectReady: ((error: Error) => void) | undefined;
-    let client: InlineClient;
-    try {
-      client = await InlineClient.createOffline(wasmBytes, (message) => {
-        rejectReady?.(new Error(message));
-      });
-    } catch (error) {
-      port.close();
-      throw error;
-    }
-    const failure = new Promise<never>((_, reject) => {
-      rejectReady = reject;
+    return new Promise((resolve, reject) => {
+      let client: InlineClient | undefined;
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+
+      function detach(): void {
+        signal?.removeEventListener("abort", onAbort);
+        clearTimeout(timer);
+      }
+
+      function fail(reason: unknown): void {
+        if (settled) return;
+        settled = true;
+        detach();
+        // Do not flush queued bootstrap work (including authentication).
+        if (client) client.#host.dispose(true);
+        else port.close();
+        reject(reason);
+      }
+
+      function onAbort(): void {
+        fail(signal?.reason);
+      }
+
+      signal?.addEventListener("abort", onAbort, { once: true });
+      void InlineClient.createOffline(
+        wasmBytes,
+        (message) => fail(new Error(message)),
+        () => {
+          if (settled || !client) return;
+          settled = true;
+          detach();
+          resolve(client);
+        },
+      ).then((opened) => {
+        if (settled) {
+          // Wasm compilation is not itself abortable.
+          opened.#host.dispose(true);
+          return;
+        }
+        client = opened;
+        try {
+          opened.#host.connectMessagePort(port);
+          timer = setTimeout(() => {
+            fail(new Error("timed out waiting for R2WP SessionReady on MessagePort"));
+          }, 10_000);
+        } catch (error) {
+          fail(error);
+        }
+      }, fail);
     });
-    const timeout = setTimeout(() => {
-      rejectReady?.(new Error("timed out waiting for R2WP SessionReady on MessagePort"));
-    }, 10_000);
-    try {
-      client.#host.connectMessagePort(port);
-      await Promise.race([client.#waitSessionReady(), failure]);
-      return client;
-    } catch (error) {
-      await client.close();
-      throw error;
-    } finally {
-      rejectReady = undefined;
-      clearTimeout(timeout);
-    }
   }
 
   get host(): IoHost {
@@ -2449,12 +2476,14 @@ const claimedMessagePorts = new WeakSet<MessagePort>();
 export async function connectMessagePort(
   port: MessagePort,
   wasmBytes: ArrayBuffer,
+  signal?: AbortSignal,
 ): Promise<RclwebClient> {
+  signal?.throwIfAborted();
   if (claimedMessagePorts.has(port)) {
     throw new Error("this R2WP MessagePort already belongs to a context");
   }
   claimedMessagePorts.add(port);
-  return InlineClient.createForMessagePort(port, wasmBytes);
+  return InlineClient.createForMessagePort(port, wasmBytes, signal);
 }
 
 /** @internal Test helper: offline inline client for scripted peer bytes. */
