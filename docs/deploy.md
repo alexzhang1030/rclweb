@@ -137,6 +137,48 @@ docker compose -f docker/compose.r1-e2e.yml build e2e
 docker compose -f docker/compose.r1-e2e.yml run --rm e2e embedded-ros-test
 ```
 
+### Shadow one observation topic
+
+On native Jazzy/Fast DDS (`J-FT`), a host that already owns two
+`EmbeddedRosRuntime` contexts in distinct DDS domains can attach one
+explicit observation topic without restarting its publisher or mounting a
+web route. Use a host-selected fully qualified message name and the RIHS
+reported by the installed Jazzy interface. For example, from an async host:
+
+```rust
+use rclwebd::ros::ShadowTopicSpec;
+
+let route = source.attach_shadow_topic(&simulation, ShadowTopicSpec {
+    source_topic: "/lab/temperature",
+    type_name: "std_msgs/msg/String",
+    expected_rihs: operator_pinned_rihs,
+}).await?;
+assert_eq!(route.target_topic(), "/rclweb_shadow/lab/temperature");
+// Later, before tearing down the simulation or opening another route:
+route.detach().await?;
+```
+
+The host call is the allowlist: there is no remote API, wildcard, name
+remapping or automatic graph discovery that creates routes. Only message
+topics are supported; no service, action or reverse path is created.
+`/rclweb_shadow` and its descendants cannot be sources. A runtime may
+participate in at most one active route. Provision only trusted observations
+on dedicated DDS domains; the installed Jazzy hash is verified on both
+contexts, but it is not authentication of remote DDS peers. External ROS
+applications and their permission to republish are not controlled here.
+
+Start a native source publisher and a native shadow subscriber before
+attaching. Initial discovery is bounded, existing target publishers or
+conflicting visible types cause refusal, and the route requires DDS-matched
+peers on both sides. The source uses best effort; the destination uses
+reliable; both are volatile with depth four. A newly discovered conflict or
+lost match stops forwarding without silently falling back. DDS discovery is
+eventually consistent, not an exclusive namespace lock. Samples are plain
+CDR1 and bounded to 64 KiB at the gateway; bursts can be dropped. Detach
+waits for entity cleanup, but cannot retract samples already queued by DDS.
+Shutting down either owner also stops the route and does not stop external
+publishers. See [the native acceptance fixture](../examples/shadow-topic/).
+
 ### Run the external native host smoke
 
 From a matching sourced ROS environment, build and run the same public

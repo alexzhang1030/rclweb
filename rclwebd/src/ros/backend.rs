@@ -50,6 +50,7 @@ enum Command {
     spec: ChannelSpec,
     sink: mpsc::Sender<SubscriptionSample>,
     continuity: Option<SubscriptionContinuity>,
+    shadow_bounded: bool,
     reply: oneshot::Sender<Result<EntityId, BackendError>>,
   },
   CreatePublisher {
@@ -124,6 +125,11 @@ enum Command {
     entity: EntityId,
     reply: oneshot::Sender<()>,
   },
+  ShadowTopicCounts {
+    topic: String,
+    publication: Option<(EntityId, bool)>,
+    reply: oneshot::Sender<Result<(usize, usize, usize), BackendError>>,
+  },
   GraphTopics {
     reply: oneshot::Sender<Result<GraphTopics, BackendError>>,
   },
@@ -183,6 +189,36 @@ impl RclBackend {
   }
 
   /// Graph query evidence surface: visible topics with their types.
+  pub(super) async fn shadow_subscription(
+    &self,
+    spec: &ChannelSpec,
+    sink: mpsc::Sender<SubscriptionSample>,
+  ) -> Result<EntityId, BackendError> {
+    let (reply, rx) = oneshot::channel();
+    self.send(Command::CreateSubscription {
+      spec: spec.clone(),
+      sink,
+      shadow_bounded: true,
+      continuity: None,
+      reply,
+    })?;
+    Self::await_reply(rx).await?
+  }
+
+  pub(super) async fn shadow_topic_counts(
+    &self,
+    topic: &str,
+    entity: Option<(EntityId, bool)>,
+  ) -> Result<(usize, usize, usize), BackendError> {
+    let (reply, rx) = oneshot::channel();
+    self.send(Command::ShadowTopicCounts {
+      topic: topic.to_owned(),
+      publication: entity,
+      reply,
+    })?;
+    Self::await_reply(rx).await?
+  }
+
   pub async fn graph_topics(&self) -> Result<GraphTopics, BackendError> {
     let (reply, rx) = oneshot::channel();
     self.send(Command::GraphTopics { reply })?;
@@ -227,7 +263,13 @@ impl RosBackend for RclBackend {
     sink: mpsc::Sender<SubscriptionSample>,
   ) -> Result<EntityId, BackendError> {
     let (reply, rx) = oneshot::channel();
-    self.send(Command::CreateSubscription { spec: spec.clone(), sink, continuity: None, reply })?;
+    self.send(Command::CreateSubscription {
+      spec: spec.clone(),
+      sink,
+      shadow_bounded: false,
+      continuity: None,
+      reply,
+    })?;
     Self::await_reply(rx).await?
   }
 
@@ -246,6 +288,7 @@ impl RosBackend for RclBackend {
       spec: spec.clone(),
       sink,
       continuity: Some(continuity),
+      shadow_bounded: false,
       reply,
     })?;
     Self::await_reply(rx).await?
@@ -411,6 +454,7 @@ struct SubscriptionEntry {
   entity: EntityId,
   channel_id: u32,
   subscription: SerializedSubscription,
+  shadow_bounded: bool,
   sink: mpsc::Sender<SubscriptionSample>,
   continuity: Option<SubscriptionContinuity>,
 }
@@ -633,6 +677,7 @@ struct Worker {
   guard: GuardCondition,
   wait_set: WaitSet,
   take: TakeBuffer,
+  shadow_take: TakeBuffer,
   next_entity: EntityId,
   subscriptions: Vec<SubscriptionEntry>,
   publishers: HashMap<EntityId, SerializedPublisher>,
@@ -714,12 +759,14 @@ impl Worker {
     let guard = GuardCondition::create(&mut attachment).map_err(map_rcl_error)?;
     let wait_set = WaitSet::new(attachment.context_ptr(), 4, 0, 4, 1).map_err(map_rcl_error)?;
     let take = TakeBuffer::new().map_err(map_rcl_error)?;
+    let shadow_take = TakeBuffer::bounded(super::shadow::MAX_SAMPLE).map_err(map_rcl_error)?;
     Ok(Self {
       domain_id,
       attachment,
       guard,
       wait_set,
       take,
+      shadow_take,
       next_entity: 0,
       subscriptions: Vec::new(),
       publishers: HashMap::new(),
@@ -795,8 +842,8 @@ impl Worker {
         };
         let _ = reply.send(result);
       }
-      Command::CreateSubscription { spec, sink, continuity, reply } => {
-        let _ = reply.send(self.create_subscription(&spec, sink, continuity));
+      Command::CreateSubscription { spec, sink, continuity, shadow_bounded, reply } => {
+        let _ = reply.send(self.create_subscription(&spec, sink, continuity, shadow_bounded));
       }
       Command::CreatePublisher { spec, reply } => {
         let _ = reply.send(self.create_publisher(&spec));
@@ -857,6 +904,31 @@ impl Worker {
       Command::Destroy { entity, reply } => {
         self.destroy_entity(entity);
         let _ = reply.send(());
+      }
+      Command::ShadowTopicCounts { topic, publication, reply } => {
+        let result = (|| {
+          let (publishers, subscribers) =
+            self.attachment.topic_peer_counts(&topic).map_err(map_rcl_error)?;
+          let matched = match publication {
+            None => 0,
+            Some((entity, true)) => self
+              .publishers
+              .get(&entity)
+              .ok_or_else(|| BackendError::new(13, "shadow publisher disappeared"))?
+              .matched_subscriptions()
+              .map_err(map_rcl_error)?,
+            Some((entity, false)) => self
+              .subscriptions
+              .iter()
+              .find(|e| e.entity == entity)
+              .ok_or_else(|| BackendError::new(13, "shadow subscription disappeared"))?
+              .subscription
+              .matched_publishers()
+              .map_err(map_rcl_error)?,
+          };
+          Ok((publishers, subscribers, matched))
+        })();
+        let _ = reply.send(result);
       }
       Command::GraphTopics { reply } => {
         let _ = reply.send(self.graph_topics());
@@ -925,6 +997,7 @@ impl Worker {
     spec: &ChannelSpec,
     sink: mpsc::Sender<SubscriptionSample>,
     continuity: Option<SubscriptionContinuity>,
+    shadow_bounded: bool,
   ) -> Result<EntityId, BackendError> {
     let Some(msg_ts) = typesupport::message_type_support(&spec.type_name) else {
       return Err(BackendError::new(10, format!("no dynamic typesupport for {}", spec.type_name)));
@@ -937,6 +1010,7 @@ impl Worker {
       entity,
       channel_id: spec.channel_id,
       subscription,
+      shadow_bounded,
       sink,
       continuity,
     });
@@ -1211,10 +1285,15 @@ impl Worker {
       let Some(entry) = self.subscriptions.get_mut(index) else {
         continue;
       };
-      loop {
-        match entry.subscription.take_serialized(&mut self.take) {
+      let (batch, take) = if entry.shadow_bounded {
+        (16, &mut self.shadow_take)
+      } else {
+        (usize::MAX, &mut self.take)
+      };
+      for _ in 0..batch {
+        match entry.subscription.take_serialized(take) {
           Ok(true) => {
-            let frame_buf = self.take.steal_prefixed_frame();
+            let frame_buf = take.steal_prefixed_frame();
             let sample = SubscriptionSample::from_prefixed_buffer(entry.channel_id, frame_buf);
             if let Some(continuity) = &entry.continuity {
               if sample.frame_buf.capacity() > crate::resume::RETAINED_BYTES
@@ -1231,7 +1310,9 @@ impl Worker {
             if let Some(continuity) = &entry.continuity {
               continuity.mark_gap();
             }
-            eprintln!("rclwebd take failed: {err}");
+            if !entry.shadow_bounded {
+              eprintln!("rclwebd take failed: {err}");
+            }
             break;
           }
         }
@@ -1419,6 +1500,7 @@ impl Worker {
     }
     self.wait_set.fini();
     self.take.fini();
+    self.shadow_take.fini();
     self.guard.fini();
     self.attachment.fini();
   }

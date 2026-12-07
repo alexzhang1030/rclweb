@@ -149,7 +149,12 @@ import { createContext, std_msgs } from "rcl-web";
 
 // peerPort is already connected to the application's R2WP peer;
 // wasmBytes contains the SDK's rclweb.wasm.
-const context = await createContext({ port: peerPort, wasmBytes });
+const bootstrap = new AbortController();
+const context = await createContext({
+  port: peerPort,
+  wasmBytes,
+  signal: bootstrap.signal,
+});
 const monitor = context.createNode("monitor");
 monitor.createSubscription(std_msgs.msg.String, "/status", 10, (msg) => {
   console.log(msg.data);
@@ -164,7 +169,11 @@ Use one full R2WP record per `ArrayBuffer` message in each direction.
 The SDK transfers its own outbound copy, not caller-owned buffers.
 Hand over a fresh, dedicated port: shutdown or failed bootstrap closes
 that endpoint. Bootstrap must reach `SessionReady` within 10 seconds
-after the port starts. There is no automatic reconnect or portable
+after the port starts. Call `bootstrap.abort()` to cancel a pending
+bootstrap. A signal that is already aborted leaves the port untouched;
+after the SDK takes it, cancellation closes that endpoint. Aborting
+after the context is ready does nothing; call `context.shutdown()`
+instead. There is no automatic reconnect or portable
 notification that the other endpoint closed. Existing URL contexts
 continue to use the WebSocket or WebTransport path.
 

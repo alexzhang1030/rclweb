@@ -747,8 +747,13 @@ export class IoHost {
     this.#flush();
   }
 
-  dispose(): void {
-    this.close();
+  dispose(discardPending = false): void {
+    if (discardPending) {
+      this.#sink?.close();
+      this.#closed = true;
+    } else {
+      this.close();
+    }
     this.#pending = [];
     this.#flushScheduled = false;
     this.#disposed = true;

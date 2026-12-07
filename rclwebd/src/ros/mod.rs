@@ -13,8 +13,10 @@ pub mod typesupport;
 mod backend;
 mod embedded;
 mod rcl;
+mod shadow;
 
 pub use backend::RclBackend;
 pub use embedded::EmbeddedRosRuntime;
+pub use shadow::{ShadowTopic, ShadowTopicSpec};
 /// Demo types historically linked at build time; now resolved via dlopen.
 pub use typesupport::DEMO_TYPES as LINKED_TYPES;
