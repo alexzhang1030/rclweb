@@ -59,6 +59,7 @@ import {
   encodeGeneratedHostValue,
   reviveGenerated,
 } from "./generated-value.ts";
+import { hasCustomTopic } from "./generated-codecs.ts";
 import type { MainToWorker, WorkerToMain } from "./worker/messages.ts";
 import { resolveGatewayConnect } from "./gateway-url.ts";
 
@@ -456,7 +457,9 @@ function bindSampleSink(
   }
   if (isGeneratedMsgType(typeName)) {
     return (event) => {
-      const generated = event.hostPayload
+      const generated = hasCustomTopic(typeName)
+        ? decodeGeneratedCdr(typeName, host.copyPayload(event.payloadPtr, event.payloadLen, event.hostPayload))
+        : event.hostPayload
         ? decodeGeneratedCdr(typeName, event.hostPayload)
         : host.decodeGenerated(
             typeName,

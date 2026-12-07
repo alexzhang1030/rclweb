@@ -84,6 +84,7 @@ test("public runtime exports stay application-facing", async () => {
     "ok",
     "rcl_interfaces",
     "rclweb_cdr_interfaces",
+    "registerGeneratedInterfaces",
     "resolveGatewayConnect",
     "rosgraph_msgs",
     "sensor_msgs",

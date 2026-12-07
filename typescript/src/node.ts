@@ -19,9 +19,6 @@ import type {
 } from "./client.ts";
 import { requireClient, type RclwebContext } from "./context.ts";
 import {
-  EchoNested,
-  EchoNested_Request,
-  EchoNested_Response,
   MeasureSequence,
   MeasureSequence_Feedback,
   MeasureSequence_Goal,
@@ -30,8 +27,10 @@ import {
   PointField,
   String as StdMsgsStringMsg,
   isGeneratedMsgType,
+  generatedOpTypeName,
   type MessageType,
 } from "./interfaces.ts";
+import { hasCustomCodec } from "./generated-codecs.ts";
 import { qosToOptions, type QoSInput } from "./qos.ts";
 import { decodeOpPayload, encodeOpPayload, reviveGenerated } from "./generated-value.ts";
 import {
@@ -44,6 +43,12 @@ import {
 } from "./types.ts";
 
 export type SubscriptionCallback<T> = (msg: T) => void;
+
+type ServiceType<Req, Res> = {
+  readonly typeName: string;
+  readonly Request: MessageType<Req>;
+  readonly Response: MessageType<Res>;
+};
 
 /** rclcpp `get_topic_names_and_types` row. */
 export type NamesAndTypes = {
@@ -110,11 +115,13 @@ export class Client<Req = Uint8Array, Res = Uint8Array> {
   readonly name: string;
   readonly typeName: string;
   #inner: Promise<ServiceClient>;
+  #codecType: string;
 
-  constructor(name: string, typeName: string, inner: Promise<ServiceClient>) {
+  constructor(name: string, typeName: string, inner: Promise<ServiceClient>, codecType = typeName) {
     this.name = name;
     this.typeName = typeName;
     this.#inner = inner;
+    this.#codecType = codecType;
     void inner.catch(() => {});
   }
 
@@ -130,9 +137,9 @@ export class Client<Req = Uint8Array, Res = Uint8Array> {
   /** rclcpp `async_send_request`. Phase 1 generated types are ROS classes; others are CDR. */
   async sendRequest(request: Req): Promise<Res> {
     const client = await this.#inner;
-    const bytes = encodeOpPayload(this.typeName, "Request", request);
+    const bytes = encodeOpPayload(this.#codecType, "Request", request);
     const response = await client.call(bytes);
-    return decodeOpPayload(this.typeName, "Response", response) as Res;
+    return decodeOpPayload(this.#codecType, "Response", response) as Res;
   }
 
   destroy(): void {
@@ -264,7 +271,7 @@ export class Node {
   #graphChanges: Array<() => void> = [];
   #publishers: Publisher<unknown>[] = [];
   #subscriptions: Subscription<unknown>[] = [];
-  #clients: Client[] = [];
+  #clients: Client<unknown, unknown>[] = [];
   #services: Service[] = [];
   #actionClients: ActionClient[] = [];
   #actionServers: ActionServer[] = [];
@@ -361,6 +368,7 @@ export class Node {
     topicName: string,
     qos: QoSInput = 10,
   ): Publisher<T> {
+    requireTopicCodec(type.typeName);
     const topic = resolveName(this.namespace, topicName);
     const inner = this.#client.session.publish(
       topic,
@@ -396,6 +404,7 @@ export class Node {
     qos: QoSInput,
     callback: SubscriptionCallback<T>,
   ): Subscription<T> {
+    requireTopicCodec(type.typeName);
     const topic = resolveName(this.namespace, topicName);
     const inner = this.#client.session.subscribe(
       topic,
@@ -416,28 +425,22 @@ export class Node {
     return subscription;
   }
 
-  createClient(
-    type: typeof EchoNested,
-    serviceName: string,
-  ): Client<EchoNested_Request, EchoNested_Response>;
+  createClient<Req, Res>(type: ServiceType<Req, Res>, serviceName: string): Client<Req, Res>;
   createClient(
     type: { readonly typeName: string },
     serviceName: string,
   ): Client<Uint8Array, Uint8Array>;
-  createClient(type: { readonly typeName: string }, serviceName: string): Client {
+  createClient(type: { readonly typeName: string }, serviceName: string): Client<unknown, unknown> {
+    const codecType = serviceCodecType(type);
     const name = resolveName(this.namespace, serviceName);
     const inner = this.#client.session.createServiceClient(name, type.typeName);
-    const client = new Client(name, type.typeName, inner);
+    const client = new Client<unknown, unknown>(name, type.typeName, inner, codecType);
     this.#clients.push(client);
     return client;
   }
 
-  createService(
-    type: typeof EchoNested,
-    serviceName: string,
-    handler: (
-      request: EchoNested_Request,
-    ) => EchoNested_Response | Promise<EchoNested_Response>,
+  createService<Req, Res>(
+    type: ServiceType<Req, Res>, serviceName: string, handler: (request: Req) => Res | Promise<Res>,
   ): Service;
   createService(
     type: { readonly typeName: string },
@@ -449,15 +452,16 @@ export class Node {
     serviceName: string,
     handler: (request: never) => unknown,
   ): Service {
+    const codecType = serviceCodecType(type);
     const name = resolveName(this.namespace, serviceName);
     const typeName = type.typeName;
     const inner = this.#client.session.createServiceServer(
       name,
       typeName,
       (request) => {
-        const decoded = decodeOpPayload(typeName, "Request", request);
+        const decoded = decodeOpPayload(codecType, "Request", request);
         return Promise.resolve(handler(decoded as never)).then((response) =>
-          encodeOpPayload(typeName, "Response", response),
+          encodeOpPayload(codecType, "Response", response),
         );
       },
     );
@@ -602,6 +606,24 @@ function field(
   f.datatype = datatype;
   f.count = count;
   return f;
+}
+
+function requireTopicCodec(typeName: string): void {
+  if (typeName !== StdMsgsStringMsg.typeName && typeName !== PointCloud2.typeName &&
+      !isGeneratedMsgType(typeName)) {
+    throw new Error(`no topic codec for ${typeName}; call enableGeneratedCodecs() from the generated module`);
+  }
+}
+
+function serviceCodecType(type: { readonly typeName: string }): string {
+  const section = "Request";
+  // Bare {typeName} calls keep the raw CDR API; a generated value opts into
+  // typed operations and must have an available operation-section codec.
+  const layout = generatedOpTypeName(type.typeName, section);
+  if (section in type && !layout) {
+    throw new Error(`no codec for ${type.typeName}; call enableGeneratedCodecs() from the generated module`);
+  }
+  return layout && hasCustomCodec(layout) && !(section in type) ? "" : type.typeName;
 }
 
 function fromWire(typeName: string, wire: SampleMessage): unknown {

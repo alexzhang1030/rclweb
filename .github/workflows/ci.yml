@@ -162,9 +162,19 @@ jobs:
           unzip -q "$chrome_dir/chrome.zip" -d "$chrome_dir"
           export CHROMIUM_BIN="$chrome_dir/chrome-headless-shell-linux64/chrome-headless-shell"
           "$CHROMIUM_BIN" --version
+          echo "CHROMIUM_BIN=$CHROMIUM_BIN" >> "$GITHUB_ENV"
           trap 'docker compose -f docker/compose.r1-e2e.yml logs status-monitor || true; docker compose -f docker/compose.r1-e2e.yml down' EXIT
           docker compose -f docker/compose.r1-e2e.yml up --build --detach status-monitor
           RCLWEB_CHROME_NO_SANDBOX=1 bun examples/status-monitor/smoke.ts
+
+
+      - name: Use generated custom ROS interfaces from the npm package in Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'docker compose -f docker/compose.r1-e2e.yml logs custom-interfaces || true; docker compose -f docker/compose.r1-e2e.yml down' EXIT
+          docker compose -f docker/compose.r1-e2e.yml up --build --detach custom-interfaces
+          RCLWEB_CHROME_NO_SANDBOX=1 bun examples/status-monitor/smoke.ts http://127.0.0.1:4174/ --custom-interfaces
 
   external-host-smoke:
     name: external-host-smoke (${{ matrix.row }})

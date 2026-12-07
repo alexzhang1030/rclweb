@@ -4,6 +4,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 const url = new URL(process.argv[2] ?? "http://127.0.0.1:4173/");
+const customInterfaces = process.argv[3] === "--custom-interfaces";
+const expectedValue = customInterfaces ? "topic-service" : "jazzy-monitor-ready";
+const minSamples = 2;
 if (!["127.0.0.1", "localhost"].includes(url.hostname)) {
   throw new Error("status-monitor smoke only accepts a loopback URL");
 }
@@ -121,10 +124,10 @@ try {
       { phase: string; message: string; value: string; count: number } | undefined;
     if (sample?.phase === "error") throw new Error(sample.message);
     last = sample;
-    return sample?.phase === "receiving" && sample.value === "jazzy-monitor-ready" && sample.count >= 2
+    return sample?.phase === "receiving" && sample.value === expectedValue && sample.count >= minSamples
       ? sample
       : undefined;
-  }, "browser did not receive at least two Jazzy status samples").catch((error) => {
+  }, `browser did not produce ${expectedValue}`).catch((error) => {
     throw new Error(error.message + "; last page state: " + JSON.stringify(last) + "; browser: " + JSON.stringify(diagnostics.slice(-12)));
   });
   console.log("status-monitor: actual browser rendered " + state.count + " samples: " + state.value);

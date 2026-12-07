@@ -4,6 +4,7 @@
  */
 
 import { decodeGeneratedCdr, encodeCatalogCdr } from "./cdr-le.ts";
+import { createGeneratedValue, hasCustomCodec } from "./generated-codecs.ts";
 import {
   Collections,
   EchoNested_Request,
@@ -14,7 +15,6 @@ import {
   NestedSample,
   PrimitiveScalars,
   Time,
-  createGenerated,
   generatedOpTypeName,
   type GeneratedOpKind,
 } from "./interfaces.ts";
@@ -79,10 +79,15 @@ export function decodeOpPayload(
   if (!section) return bytes;
   const fromCdr = decodeGeneratedCdr(section, bytes);
   if (fromCdr) return fromCdr;
+  if (hasCustomCodec(section)) throw new Error(`invalid CDR for generated section ${section}`);
   return decodeGeneratedHostValue(section, bytes);
 }
 
 export function reviveGenerated(typeName: string, value: unknown): GeneratedValue {
+  if (hasCustomCodec(typeName) && value != null && typeof value === "object" &&
+      (value.constructor as { typeName?: string }).typeName === typeName) {
+    return value;
+  }
   if (typeName === PrimitiveScalars.typeName) {
     return Object.assign(new PrimitiveScalars(), value);
   }
@@ -121,7 +126,7 @@ export function reviveGenerated(typeName: string, value: unknown): GeneratedValu
     msg.sample = reviveNested(src?.sample);
     return msg;
   }
-  const created = createGenerated(typeName);
+  const created = createGeneratedValue(typeName);
   if (created) return Object.assign(created, value);
   throw new Error(`unsupported generated type ${typeName}`);
 }

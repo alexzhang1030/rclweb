@@ -10,6 +10,7 @@ FROM ${BUN_IMAGE} AS bun
 FROM docker.io/library/ros:jazzy-ros-base-noble@sha256:da725acf8b0f9f30c683e33ffbdcd6482d077af96d6fdc7688c5f4f280b7d923
 
 ARG RMW_APT_PACKAGES=""
+ARG BUILD_CUSTOM_INTERFACES=0
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
@@ -20,6 +21,9 @@ RUN apt-get update \
     pkg-config \
     python3 \
     ${RMW_APT_PACKAGES} \
+  && if [ "$BUILD_CUSTOM_INTERFACES" = 1 ]; then \
+    apt-get install -y --no-install-recommends cmake ros-jazzy-rosidl-default-generators; \
+  fi \
   && rm -rf /var/lib/apt/lists/*
 
 # Rust (pinned to repo toolchain channel)
@@ -47,6 +51,14 @@ RUN bun install --frozen-lockfile \
   && cargo build --locked -p rclwebd --features ros --release --bin rclwebd --example status_monitor \
   && bun run scripts/build-wasm.ts \
   && bun run --filter rcl-web build
+
+RUN if [ "$BUILD_CUSTOM_INTERFACES" = 1 ]; then \
+  . /opt/ros/jazzy/setup.sh \
+  && cmake -S examples/custom-interfaces/rclweb_external_fixture -B /tmp/custom-interfaces \
+    -DCMAKE_INSTALL_PREFIX=/opt/rclweb-custom-interfaces \
+  && cmake --build /tmp/custom-interfaces --target install -j 4 \
+  && rm -rf /tmp/custom-interfaces; \
+  fi
 
 COPY docker/r1-e2e-entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh

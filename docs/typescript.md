@@ -317,32 +317,51 @@ npx rcl-web gen --root /opt/ros/jazzy/share --out src/generated
 `--out file.ts` writes runtime classes. `--out file.d.ts` writes types
 only. A directory writes one file per package.
 
+Compile and install the same ROS interface package into the native gateway’s
+sourced environment. Then explicitly enable the generated codec catalog
+before opening any of its channels:
+
 ```ts
 import { init, Node } from "rcl-web";
-import { my_interfaces } from "./generated/my_interfaces.ts";
+import { enableGeneratedCodecs, my_interfaces } from "./generated/my_interfaces.ts";
 
+enableGeneratedCodecs();
 await init();
 const node = new Node("ui");
 
 const status = new my_interfaces.msg.Status();
 status.battery = 0.8;
+node.createPublisher(my_interfaces.msg.Status, "status", 10).publish(status);
+node.createSubscription(my_interfaces.msg.Status, "status", 10, (sample) => {
+  console.log(sample.battery);
+});
 
-const setMode = node.createClient(my_interfaces.srv.SetMode, "set_mode");
+const modeService = node.createClient(my_interfaces.srv.SetMode, "set_mode");
+const request = new my_interfaces.srv.SetMode.Request();
+const response = await modeService.sendRequest(request);
+
 ```
 
-The classes match `std_msgs.msg.String`: `typeName`, ROS field names,
-`int64` / `uint64` as `bigint`, `uint8[]` as `Uint8Array`. OMG `.idl`
-is not accepted.
+The generated classes use ROS field names, `bigint` for 64-bit integers,
+and `Uint8Array` for byte arrays. The same CDR codec handles nested message
+classes and typed service request/response. Built-in message paths and
+untyped service CDR remain available. Custom actions still use the existing
+raw CDR path; typed native action support is not part of this codec opt-in.
+Use a runtime `.ts` module, not `.d.ts`, for codecs. Supply all non-built-in
+nested layouts together in the same generated module. Missing codecs,
+conflicting names, invalid fields, invalid CDR, recursive layouts and payloads
+over the custom budgets are rejected. OMG `.idl` input is not supported.
 
-Topic encode/decode covers the ROS 2 core interface packages this
-package ships, plus `std_msgs.msg.String`,
-`sensor_msgs.msg.PointCloud2`, and `rclweb_cdr_interfaces.msg.*`.
-A type from `npx rcl-web gen` that is not in that set is a typed
-object and a `typeName`; inbound samples of other topic types are
-dropped. Generated services and actions open the channel by
-`typeName`; `sendRequest` / `sendGoal` still take `Uint8Array` CDR
-unless the type is a generated service/action the package ships
-(`EchoNested`, `MeasureSequence`, `std_srvs`, …).
+**Same-package contract:** this is explicit opt-in for applications that deploy
+the exact interface definitions used by the browser on the native ROS host.
+The existing row-specific placeholders for non-corpus identities are not a
+proof of schema equality; there is no schema negotiation or installation of
+native ROS interfaces by the browser. Do not enable a catalog from a different
+version of the package. The external-browser acceptance lane checks real
+Jazzy/Fast DDS; other ROS rows are not qualified by that test.
+
+The packed npm artifact is exercised by the
+[custom interface browser smoke](../examples/custom-interfaces/README.md).
 
 ## Public vs internal
 

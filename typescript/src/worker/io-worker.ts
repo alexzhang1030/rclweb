@@ -140,6 +140,21 @@ function deliverSample(event: SampleAppEvent): void {
     }
     return;
   }
+  // Custom catalogs are installed in the application realm, not cloned into
+  // the Worker. Transfer the CDR body under the existing generated envelope.
+  if (typeName && typeName !== "std_msgs/msg/String" && !isPointCloud2Type(typeName)) {
+    if (transferHostCdr(host, event, { kind: "generated", typeName })) return;
+    const cdr = host.copyPayload(event.payloadPtr, event.payloadLen, event.hostPayload);
+    host.releaseLease(event.leaseId);
+    host.flushSync();
+    if (cdr.buffer instanceof ArrayBuffer) {
+      post({
+        type: "sampleHostCdr", kind: "generated", typeName, channelId: event.channelId,
+        buffer: cdr.buffer, byteOffset: cdr.byteOffset, byteLength: cdr.byteLength,
+      }, [cdr.buffer]);
+    }
+    return;
+  }
   const kind: "string" | "pointcloud2" = isPointCloud2Type(typeName)
     ? "pointcloud2"
     : "string";
