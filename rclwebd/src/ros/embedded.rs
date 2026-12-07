@@ -15,11 +15,12 @@ use axum::routing::get;
 use bytes::Bytes;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
-use tokio::sync::{RwLock, watch};
+use tokio::sync::{RwLock, Semaphore, watch};
 
-struct SessionScope {
-  closing: watch::Sender<bool>,
-  sessions: RwLock<()>,
+pub(super) struct SessionScope {
+  pub(super) closing: watch::Sender<bool>,
+  pub(super) sessions: RwLock<()>,
+  pub(super) shadow_slot: Arc<Semaphore>,
 }
 
 impl SessionScope {
@@ -43,9 +44,9 @@ struct RouteState {
 /// Dropping the owner also signals connections to shut down, but does not wait
 /// for connection tasks still holding the backend.
 pub struct EmbeddedRosRuntime {
-  backend: Option<Arc<RclBackend>>,
-  config: Arc<GatewayConfig>,
-  scope: Arc<SessionScope>,
+  pub(super) backend: Option<Arc<RclBackend>>,
+  pub(super) config: Arc<GatewayConfig>,
+  pub(super) scope: Arc<SessionScope>,
 }
 
 impl EmbeddedRosRuntime {
@@ -68,7 +69,11 @@ impl EmbeddedRosRuntime {
     Ok(Self {
       backend: Some(backend),
       config: Arc::new(config),
-      scope: Arc::new(SessionScope { closing, sessions: RwLock::new(()) }),
+      scope: Arc::new(SessionScope {
+        closing,
+        sessions: RwLock::new(()),
+        shadow_slot: Arc::new(Semaphore::new(1)),
+      }),
     })
   }
 
@@ -127,7 +132,7 @@ async fn upgrade(ws: WebSocketUpgrade, State(state): State<RouteState>) -> Respo
   })
 }
 
-async fn wait_closed(mut closing: watch::Receiver<bool>) {
+pub(super) async fn wait_closed(mut closing: watch::Receiver<bool>) {
   let _ = closing.wait_for(|closed| *closed).await;
 }
 

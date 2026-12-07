@@ -146,6 +146,11 @@ jobs:
       - name: Verify two native Jazzy contexts in one host
         run: docker compose -f docker/compose.r1-e2e.yml run --rm e2e embedded-ros-test
 
+      - name: Verify the checked native shadow route across Jazzy domains
+        run: >-
+          docker compose -f docker/compose.r1-e2e.yml run --rm --entrypoint bash e2e
+          -c 'source /opt/ros/jazzy/setup.bash && bash examples/shadow-topic/run.sh --release'
+
       - name: Set up Bun for the browser smoke
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
