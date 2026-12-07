@@ -1,15 +1,39 @@
 # Deploying `rclwebd`
 
-Operator profile for the runtime images and process operations. The
-gateway remains the trust boundary ([security](./security.md)); this
-page covers how to run it.
+Operator profile for the host install, runtime images, and process
+operations. The gateway remains the trust boundary
+([security](./security.md)); this page covers how to run it.
+
+`init()` talks to `ws://127.0.0.1:8794/ws`.
+
+## apt
+
+Ubuntu 24.04 (Jazzy / `noble`) and 22.04 (Humble / `jammy`). This is
+this project's repo, not bloom and not `packages.ros.org`
+([ADR 0019](./adr/0019-own-apt-repository.md)). The package name is
+`rclwebd`. Never `ros-jazzy-rclwebd` / `ros-humble-rclwebd`. The
+index is
+[https://alexzhang1030.github.io/rclweb/apt](https://alexzhang1030.github.io/rclweb/apt).
+`enable-rclweb-apt.sh` writes a `Signed-By` deb822 source. Do not
+`apt-key add`.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/alexzhang1030/rclweb/main/scripts/enable-rclweb-apt.sh | sudo bash
+sudo apt update
+sudo apt install rclwebd
+```
+
+The systemd unit is installed and **not** enabled. After you edit
+`/etc/rclwebd/rclwebd.env`, `systemctl enable --now rclwebd`. Offline:
+`dpkg -i rclweb-apt-source_*_all.deb` from the Release, or
+`dpkg -i rclwebd_*~noble_amd64.deb` / `~jammy` without a source.
 
 ## Prebuilt image
 
-The release workflow publishes the Jazzy (J-FT) and Humble (H-FT)
+The release workflow also publishes the Jazzy (J-FT) and Humble (H-FT)
 images to GHCR
 ([ADR 0018](./adr/0018-prebuilt-gateway-distribution.md),
-[release](./release.md)). No clone or toolchain required:
+[release](./release.md)):
 
 ```bash
 docker run --rm --network host ghcr.io/alexzhang1030/rclwebd:jazzy
@@ -75,10 +99,12 @@ and context, not just another WebSocket session. The host chooses
 where to mount both routers and when to close each owner:
 
 ```rust
-use rclwebd::{GatewayConfig, ros::EmbeddedRosRuntime};
+use rclwebd::{GatewayConfig, ros::EmbeddedRosRuntime, support_row_from_env};
 
-let first = EmbeddedRosRuntime::start("first_monitor", GatewayConfig::default())?;
-let second = EmbeddedRosRuntime::start("second_monitor", GatewayConfig::default())?;
+let support_row = support_row_from_env()?;
+let config = || GatewayConfig { support_row, ..GatewayConfig::default() };
+let first = EmbeddedRosRuntime::start("first_monitor", config())?;
+let second = EmbeddedRosRuntime::start("second_monitor", config())?;
 let app = axum::Router::new()
     .nest("/first", first.session_router())
     .nest("/second", second.session_router());
@@ -95,8 +121,10 @@ explicit shutdown to wait for completion; dropping the owner is an
 emergency fallback that signals closure without awaiting live sessions.
 No operations endpoints or WebTransport listener are started by this API.
 
-The browser SDK still opens channels in ROS domain 0. The native
-isolation test uses the protocol client with explicit domain IDs, two
+The example keeps both contexts in domain 0, the default domain the
+browser SDK also uses. They have separate lifetimes but share the same
+DDS domain. The native isolation test checks separate domains using the
+protocol client with explicit domain IDs, two
 real Jazzy publishers and one host listener. It checks a newly published
 sample after one runtime closes. To reproduce:
 
