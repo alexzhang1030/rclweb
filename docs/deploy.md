@@ -133,6 +133,34 @@ docker compose -f docker/compose.r1-e2e.yml build e2e
 docker compose -f docker/compose.r1-e2e.yml run --rm e2e embedded-ros-test
 ```
 
+### Run the external native host smoke
+
+From a matching sourced ROS environment, build and run the same public
+consumer used by CI. The build stages the app in a temporary Cargo workspace;
+it links `rclwebd` with `ros` and only public APIs. Run the executable directly
+rather than via Cargo, so the sourced environment must provide the native
+loader paths. For Humble/Fast DDS, regenerate the FFI against the Humble
+headers before building, as the bundled bindings target Jazzy.
+
+```bash
+# Source the matching ROS installation first, e.g. /opt/ros/jazzy/setup.bash.
+export ROS_PREFIX="/opt/ros/$ROS_DISTRO"     # adjust for non-apt installs
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST  # Jazzy
+export ROS_LOCALHOST_ONLY=1                    # Humble
+unset RCLWEBD_SUPPORT_ROW
+bash scripts/build-external-axum-host.sh /tmp/rclweb-host-smoke
+/tmp/rclweb-host-smoke J-FT                    # use H-FT with Humble bindings
+```
+
+The smoke checks that the sourced environment selects the expected row,
+two contexts share one host listener, closing one rejects new upgrades on
+its route (HTTP 503), the already-connected sibling still responds, and
+the host's own HTTP route survives both closures. CI runs it on the
+digest-pinned Jazzy and Humble Fast DDS images. The separate Jazzy
+publisher/receiver acceptance test above verifies live DDS traffic and
+domain isolation, which the external-host smoke does not test.
+
 ## Artifact
 
 One support row per process

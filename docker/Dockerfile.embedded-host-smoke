@@ -1,0 +1,43 @@
+# Build the public native consumer against the exact ROS row's FFI.
+ARG ROS_IMAGE
+FROM ${ROS_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive CARGO_NET_RETRY=8
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends \
+    build-essential ca-certificates clang curl libclang-dev pkg-config \
+  && rm -rf /var/lib/apt/lists/*
+
+COPY rust-toolchain.toml /tmp/rust-toolchain.toml
+RUN channel="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' /tmp/rust-toolchain.toml)" \
+  && curl --retry 8 --retry-all-errors --retry-delay 2 --connect-timeout 20 \
+      --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
+      --default-toolchain "$channel" --profile minimal
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+WORKDIR /workspace
+COPY . /workspace
+ARG EXPECTED_ROW
+ENV EXPECTED_ROW=${EXPECTED_ROW} RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+    ROS_LOCALHOST_ONLY=1 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+
+# Jazzy has committed bindings; Humble must not link those against its ABI.
+RUN set -eu; \
+  export ROS_PREFIX="/opt/ros/$ROS_DISTRO"; \
+  set +u; . "$ROS_PREFIX/setup.sh"; set -u; \
+  case "$EXPECTED_ROW:$ROS_DISTRO" in \
+    J-FT:jazzy) ;; \
+    H-FT:humble) \
+      channel="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' rust-toolchain.toml)"; \
+      export RUSTUP_TOOLCHAIN="$channel"; \
+      rustup component add rustfmt; \
+      cargo install --locked --version 0.72.1 bindgen-cli; \
+      bash scripts/generate-rcl-bindings.sh ;; \
+    *) echo "unexpected ROS image and support row: $ROS_DISTRO / $EXPECTED_ROW" >&2; exit 1 ;; \
+  esac; \
+  bash scripts/build-external-axum-host.sh /usr/local/bin/rclweb-host-smoke
+
+# Do not let Docker or Cargo add the native loader path for the consumer.
+# The sourced setup alone supplies it, and support_row_from_env derives the row.
+WORKDIR /
+CMD ["bash", "-c", "source /opt/ros/${ROS_DISTRO}/setup.bash && exec env -u RCLWEBD_SUPPORT_ROW timeout 45 /usr/local/bin/rclweb-host-smoke \"$EXPECTED_ROW\""]
