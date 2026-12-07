@@ -47,8 +47,20 @@ still covers the types `rcl-web` ships.
 
 The published SDK requires a gateway URL. Use `ws://127.0.0.1:8794/ws`
 for a gateway on the same machine as the browser. Start `rclwebd` on a
-machine that can join the ROS domain. Run the version-matched image
-(no clone or toolchain; use `:0.0.6-h-ft` for Humble):
+machine that can join the ROS domain.
+
+On Ubuntu 24.04 (Jazzy) or 22.04 (Humble) the host install is apt
+([deploy](./docs/deploy.md#apt), [ADR 0019](./docs/adr/0019-own-apt-repository.md)).
+The package name is `rclwebd`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/alexzhang1030/rclweb/main/scripts/enable-rclweb-apt.sh | sudo bash
+sudo apt update
+sudo apt install rclwebd
+```
+
+Docker (`:0.0.6-h-ft` for Humble) and a from-source crate build are
+secondary. Run the version-matched image (no clone or toolchain):
 
 ```bash
 docker run --rm --network host ghcr.io/alexzhang1030/rclwebd:0.0.6-j-ft
