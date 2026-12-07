@@ -195,7 +195,7 @@ fn text_value(text: &str) -> CborValue<'static> {
   CborValue::Text(Cow::Owned(text.to_owned()))
 }
 
-fn negotiated_capabilities_value(hello: &ServerHello) -> CborValue<'static> {
+pub(crate) fn negotiated_capabilities_value(hello: &ServerHello) -> CborValue<'static> {
   let mut transport = vec![
     (1, CborValue::Bool(hello.transport_capabilities.webtransport_http3)),
     (2, CborValue::Bool(hello.transport_capabilities.binary_wss)),
@@ -256,6 +256,40 @@ pub fn session_ready(
     (53, bytes_value(session_id)),
     (54, negotiated_capabilities_value(server_hello)),
   ])
+}
+
+/// A resume response is the entry response for this transport, not a
+/// SessionReady and not an acknowledgement of any effectful operation.
+pub(crate) fn resume_result(
+  correlation: &[u8],
+  result: Result<(u32, u64), &'static str>,
+) -> CborValue<'static> {
+  let mut fields = vec![(1, CborValue::Unsigned(14)), (2, bytes_value(correlation))];
+  match result {
+    Ok((id, next)) => {
+      fields.push((46, CborValue::Bool(true)));
+      fields.push((
+        47,
+        CborValue::Array(vec![CborValue::Map(vec![
+          (1, CborValue::Unsigned(u64::from(id))),
+          (2, CborValue::Unsigned(0)),
+          (3, CborValue::Unsigned(next)),
+        ])]),
+      ));
+    }
+    Err(reason) => {
+      fields.push((46, CborValue::Bool(false)));
+      fields.push((
+        15,
+        CborValue::Map(vec![
+          (48, CborValue::Unsigned(if reason == "resume_gap_or_expired" { 17 } else { 26 })),
+          (49, CborValue::Unsigned(0)),
+          (51, text_value(reason)),
+        ]),
+      ));
+    }
+  }
+  CborValue::Map(fields)
 }
 
 /// ChannelReady success (`allow`) with concrete effective QoS.

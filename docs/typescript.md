@@ -66,6 +66,50 @@ local-dev WebTransport hashes. Applications leave it unset. See
 your topics, services, and actions. In-flight `sendRequest` / `sendGoal`
 promises reject with `"session reconnected"`.
 
+### Resume one read-only subscription (development)
+
+An opted-in authenticated WebSocket can keep **one** reliable,
+transient-local topic subscription across a short network interruption.
+The publisher must offer compatible QoS. All ordinary SDK connections,
+including fresh reconnect, keep their existing behavior.
+
+```ts
+import { createContext, std_msgs } from "rcl-web";
+
+const ctx = await createContext("wss://gateway.example/ws", {
+  transport: "websocket",
+  reconnect: true,
+  subscriptionResume: {
+    credential: getCurrentGatewayOidcToken,
+    onGap: (error) => console.error("Cannot resume; start a new view", error),
+  },
+});
+const monitor = ctx.createNode("status_monitor");
+monitor.createSubscription(std_msgs.msg.String, "/status", 10, (message) => {
+  console.log(message.data);
+});
+```
+
+Your app supplies `getCurrentGatewayOidcToken` using its existing credential
+source. The SDK calls it on each connection and does not put credentials
+in URLs or persist them. Only loopback permits cleartext WebSocket.
+The gateway must enable the profile with `RCLWEBD_SUBSCRIPTION_RESUME=1`
+and configure OIDC. Embedded hosts can set `offer_subscription_resume`
+on their `GatewayConfig`. Only J-FT (Jazzy / Fast DDS) supports this profile.
+Other rows keep ordinary sessions and do not negotiate resume, even with the
+flag enabled. Leave `subscriptionResume` unset on those rows to use ordinary
+reconnect. The experimental browser path uses the inline host.
+
+The same gateway owner retains at most 32 frames/256 KiB for 15 seconds
+after disconnect. Missing or expired history, an incompatible gateway,
+or authentication failure are explicit failures; there is no silent fresh
+fallback. Close the failed context and connect again deliberately if a
+new baseline is wanted. A context restart, process restart, or new page
+does not recover past data. This covers continuity after the gateway
+receives a DDS sample, not completeness of the upstream DDS stream.
+No publishers, service, action or other effectful channels can use this
+profile; none of those operations can be replayed by reconnect.
+
 ## Connect to two gateways
 
 Use `createContext` when one application needs independent connections.

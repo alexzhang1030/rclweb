@@ -8,6 +8,10 @@
 use crate::qos::EffectiveQos;
 use crate::telemetry::GatewayTelemetry;
 use bytes::Bytes;
+use std::sync::{
+  Arc,
+  atomic::{AtomicBool, Ordering},
+};
 use tokio::sync::mpsc;
 
 /// Opaque backend entity handle (publisher, subscription, service, or action).
@@ -63,6 +67,26 @@ impl SubscriptionSample {
   #[must_use]
   pub fn payload(&self) -> &[u8] {
     &self.frame_buf[SAMPLE_HEADER_PREFIX..]
+  }
+}
+
+/// Sticky loss marker for a single subscription's gateway delivery path.
+///
+/// This only tracks failures between the native take and gateway receiver.
+/// It does not assert that upstream DDS retained every published sample.
+#[derive(Clone, Debug, Default)]
+pub struct SubscriptionContinuity(Arc<AtomicBool>);
+
+impl SubscriptionContinuity {
+  /// Must be marked at the producer before continuing after a native take
+  /// failure or dropped delivery, including a dropped final sample.
+  pub fn mark_gap(&self) {
+    self.0.store(true, Ordering::Release);
+  }
+
+  #[must_use]
+  pub fn has_gap(&self) -> bool {
+    self.0.load(Ordering::Acquire)
   }
 }
 
@@ -278,6 +302,25 @@ pub trait RosBackend: Send + Sync + 'static {
     sink: mpsc::Sender<SubscriptionSample>,
   ) -> impl Future<Output = Result<EntityId, BackendError>> + Send;
 
+  /// Whether this backend can provide an independent, sticky gap signal for
+  /// tracked subscriptions. An uninstrumented/mock backend cannot advertise
+  /// continuity by silently using the ordinary subscription path.
+  fn supports_tracked_subscription(&self) -> bool {
+    false
+  }
+
+  /// Create a subscription whose native ingress reports any known gap.
+  /// The backend must never acknowledge this request without wiring the
+  /// marker into its actual producer path.
+  fn create_tracked_subscription(
+    &self,
+    _spec: &ChannelSpec,
+    _sink: mpsc::Sender<SubscriptionSample>,
+    _continuity: SubscriptionContinuity,
+  ) -> impl Future<Output = Result<EntityId, BackendError>> + Send {
+    std::future::ready(Err(BackendError::new(13, "subscription_continuity_unavailable")))
+  }
+
   /// Create a serialized publisher.
   fn create_publisher(
     &self,
@@ -396,6 +439,16 @@ pub trait RosBackend: Send + Sync + 'static {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn native_continuity_marker_stays_sticky_across_owners() {
+    let marker = SubscriptionContinuity::default();
+    let producer = marker.clone();
+    assert!(!marker.has_gap());
+    std::thread::spawn(move || producer.mark_gap()).join().unwrap();
+    assert!(marker.has_gap());
+    assert!(marker.clone().has_gap());
+  }
 
   #[test]
   fn from_prefixed_buffer_keeps_payload_in_place() {

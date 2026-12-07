@@ -12,7 +12,8 @@ use crate::protocol::cbor::CborValue;
 use crate::protocol::control::{
   CONTROL_KIND_AUTHENTICATE, CONTROL_KIND_CHANNEL_READY, CONTROL_KIND_CLOSE_CHANNEL,
   CONTROL_KIND_ERROR, CONTROL_KIND_HEARTBEAT, CONTROL_KIND_OPEN_CHANNEL,
-  CONTROL_KIND_SESSION_READY, ControlMessage,
+  CONTROL_KIND_SESSION_READY, CONTROL_KIND_SESSION_RESUME, CONTROL_KIND_SESSION_RESUME_RESULT,
+  ControlMessage,
 };
 use crate::protocol::frame::{DecodedFrame, FramePayload, OPCODE_CONTROL_CBOR, OPCODE_ROS_SAMPLE};
 use std::borrow::Cow;
@@ -527,4 +528,159 @@ fn operation_scoped_error_cancels_without_failing_session() {
   assert!(!fx.session_error);
   assert_eq!(s.phase(), SessionPhase::Ready);
   assert_eq!(s.channel_state(1), ChannelState::Active);
+}
+
+fn through_resume_hello(role: Role, offer: bool, select: bool) -> Session {
+  let mut session = Session::new(role);
+  let BootstrapRecord::ClientHello(mut request) = client_hello() else { unreachable!() };
+  let BootstrapRecord::ServerHello(mut response) = server_hello() else { unreachable!() };
+  if offer {
+    request.extension_capabilities.push(1);
+  }
+  if select {
+    response.extension_capabilities.push(1);
+  }
+  let request = BootstrapRecord::ClientHello(request);
+  let response = BootstrapRecord::ServerHello(response);
+  match role {
+    Role::Server => {
+      session.ingest_bootstrap(&request).unwrap();
+      session.record_send_bootstrap(&response).unwrap();
+    }
+    Role::Client => {
+      session.record_send_bootstrap(&request).unwrap();
+      session.ingest_bootstrap(&response).unwrap();
+    }
+  }
+  session
+}
+
+fn resume(corr_byte: u8) -> DecodedFrame<'static> {
+  control_frame(CONTROL_KIND_SESSION_RESUME, BTreeMap::from([(2, corr(corr_byte))]))
+}
+
+fn resume_result(corr_byte: u8, accepted: bool) -> DecodedFrame<'static> {
+  control_frame(
+    CONTROL_KIND_SESSION_RESUME_RESULT,
+    BTreeMap::from([
+      (2, corr(corr_byte)),
+      (46, CborValue::Bool(accepted)),
+      (47, CborValue::Array(vec![])),
+    ]),
+  )
+}
+
+#[test]
+fn resume_requires_mutual_capability_and_exclusive_entry() {
+  for (offered, selected) in [(false, false), (true, false), (false, true)] {
+    let mut server = through_resume_hello(Role::Server, offered, selected);
+    assert!(server.ingest_frame(&resume(7)).is_err());
+    assert_eq!(server.phase(), SessionPhase::SelectedAwaitAuthenticate);
+  }
+
+  let mut server = through_resume_hello(Role::Server, true, true);
+  server.ingest_frame(&authenticate(5)).unwrap();
+  assert!(server.ingest_frame(&resume(7)).is_err());
+  assert!(server.record_send_frame(&resume_result(5, true)).is_err());
+  server.record_send_frame(&session_ready(5)).unwrap();
+  assert!(server.ingest_frame(&resume(7)).is_err());
+}
+
+#[test]
+fn resume_result_is_strictly_correlated_and_gates_ready_for_both_roles() {
+  let mut server = through_resume_hello(Role::Server, true, true);
+  let mut client = through_resume_hello(Role::Client, true, true);
+  let request = resume(7);
+  assert!(client.ingest_frame(&resume_result(7, true)).is_err());
+  assert!(client.record_send_frame(&request).unwrap().resume_requested);
+  assert!(server.ingest_frame(&request).unwrap().resume_requested);
+  assert!(server.ingest_frame(&resume(7)).is_err());
+  assert!(server.ingest_frame(&authenticate(7)).is_err());
+  assert!(server.ingest_frame(&heartbeat()).is_err());
+  assert!(server.record_send_frame(&session_ready(7)).is_err());
+  assert!(server.record_send_frame(&resume_result(8, true)).is_err());
+  assert!(client.ingest_frame(&resume_result(8, true)).is_err());
+  assert_eq!(server.phase(), SessionPhase::SelectedAwaitResumeResult);
+  assert_eq!(client.phase(), SessionPhase::SelectedAwaitResumeResult);
+  let mut prior_server = Session::new(Role::Server);
+  let mut prior_client = Session::new(Role::Client);
+  server_through_ready(&mut prior_server);
+  client_through_ready(&mut prior_client);
+  let accepted = resume_result(7, true);
+  assert!(server.record_send_frame(&accepted).is_err(), "cannot attach without prior ledger");
+  server.prepare_resume_from(&prior_server).unwrap();
+  client.prepare_resume_from(&prior_client).unwrap();
+  assert_eq!(server.record_send_frame(&accepted).unwrap().resume_accepted, Some(true));
+  assert!(client.ingest_frame(&accepted).unwrap().entered_ready);
+  assert_eq!(server.phase(), SessionPhase::Ready);
+  assert_eq!(client.phase(), SessionPhase::Ready);
+  assert!(client.ingest_frame(&accepted).is_err());
+}
+
+#[test]
+fn rejected_resume_is_terminal_and_cannot_authenticate_in_place() {
+  for result in [resume_result(7, false), error_session(7)] {
+    let mut server = through_resume_hello(Role::Server, true, true);
+    server.ingest_frame(&resume(7)).unwrap();
+    assert!(server.record_send_frame(&error_session(8)).is_err());
+    let effects = server.record_send_frame(&result).unwrap();
+    assert_eq!(effects.resume_accepted, Some(false));
+    assert!(effects.session_error);
+    assert!(!effects.entered_ready);
+    assert_eq!(server.phase(), SessionPhase::Failed);
+    assert!(server.ingest_frame(&authenticate(7)).is_err());
+  }
+}
+
+#[test]
+fn resume_reactivates_only_prior_live_subscriptions_and_keeps_consumed_ids() {
+  let mut old = Session::new(Role::Server);
+  server_through_ready(&mut old);
+  for (id, kind) in [
+    (4, OperationKind::TopicSubscribe),
+    (5, OperationKind::TopicPublish),
+    (6, OperationKind::TopicSubscribe),
+  ] {
+    old.ingest_frame(&open_channel(id, kind, 2)).unwrap();
+    old.record_send_frame(&channel_ready(id, ChannelResult::Allow, 2)).unwrap();
+  }
+  old.ingest_frame(&close_channel(6)).unwrap();
+  let mut next = through_resume_hello(Role::Server, true, true);
+  next.ingest_frame(&resume(7)).unwrap();
+  next.prepare_resume_from(&old).unwrap();
+  let result = |ids: &[u32]| {
+    control_frame(
+      CONTROL_KIND_SESSION_RESUME_RESULT,
+      BTreeMap::from([
+        (2, corr(7)),
+        (46, CborValue::Bool(true)),
+        (
+          47,
+          CborValue::Array(
+            ids
+              .iter()
+              .map(|&id| {
+                CborValue::Map(vec![
+                  (1, CborValue::Unsigned(u64::from(id))),
+                  (2, CborValue::Unsigned(0)),
+                  (3, CborValue::Unsigned(0)),
+                ])
+              })
+              .collect(),
+          ),
+        ),
+      ]),
+    )
+  };
+  for bad in [&[5][..], &[6][..], &[99][..], &[4, 4][..]] {
+    assert!(next.record_send_frame(&result(bad)).is_err());
+    assert_eq!(next.phase(), SessionPhase::SelectedAwaitResumeResult);
+  }
+  next.record_send_frame(&result(&[4])).unwrap();
+  assert_eq!(next.channel_state(4), ChannelState::Active);
+  assert_eq!(next.channel_state(5), ChannelState::Closed);
+  assert_eq!(next.channel_state(6), ChannelState::Closed);
+  assert!(next.ingest_frame(&open_channel(5, OperationKind::TopicPublish, 1)).is_err());
+  assert!(next.record_send_frame(&ros_sample(4)).is_ok());
+  assert!(next.record_send_frame(&ros_sample(6)).is_err());
 }

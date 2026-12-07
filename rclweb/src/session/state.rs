@@ -29,6 +29,8 @@ pub enum SessionPhase {
   SelectedAwaitAuthenticate,
   /// Authenticate observed; waiting for SessionReady or Error.
   SelectedAwaitSessionReady,
+  /// SessionResume observed; waiting for a correlated resume result or session error.
+  SelectedAwaitResumeResult,
   /// SessionReady accepted; control and data rules for ready state apply.
   Ready,
   /// BootstrapError terminated the connection without a selected plane.
@@ -45,6 +47,7 @@ impl SessionPhase {
       self,
       Self::SelectedAwaitAuthenticate
         | Self::SelectedAwaitSessionReady
+        | Self::SelectedAwaitResumeResult
         | Self::Ready
         | Self::Failed
     )

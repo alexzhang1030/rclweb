@@ -245,9 +245,9 @@ export type RclwebClient = {
   /** Browser-engine copy/poll counters (inline host, or last Worker poll). */
   telemetry(): EngineTelemetrySnapshot | null;
   /**
-   * Fresh-session reconnect. Re-opens tracked subscribe, publish, service,
-   * and action channels after SessionReady, keeping the same channel IDs so
-   * existing session objects keep working. SessionResume stays parked.
+   * Replace the transport. Ordinarily this opens a fresh session and
+   * recreates channels; an explicit subscriptionResume profile instead
+   * reattaches its existing subscription or reports a gap.
    */
   reconnect(): Promise<void>;
   close(): Promise<void>;
@@ -567,6 +567,7 @@ class InlineClient implements RclwebClient {
   #dynamicSchemas = new DynamicTopicSession();
   #graph: GraphView = { generation: 0, nodes: [], endpoints: [] };
   #connectWaiters: Array<() => void> = [];
+  #rejectResumeReady?: (error: Error) => void;
   #reconnectAttempts = 0;
   #reconnecting = false;
 
@@ -594,6 +595,7 @@ class InlineClient implements RclwebClient {
         client.#deliverSample(event);
       },
       onTransportError(message) {
+        client.#rejectResumeReady?.(new Error(message));
         for (const pending of client.#pendingSubs.values()) {
           pending.reject(new Error(message));
         }
@@ -604,22 +606,31 @@ class InlineClient implements RclwebClient {
         client.#pendingPubs.clear();
       },
       onClosed() {
+        client.#rejectResumeReady?.(new Error("subscription resume transport closed"));
         if (client.#reconnecting) return;
         client.#dynamicSchemas.reset();
         client.#rejectInflight("session closed");
-        if (client.#options.reconnect && client.#url) {
+        if (client.#options.reconnect && client.#url
+            && (!client.#options.subscriptionResume || client.#channels.size === 1)) {
           void client.#autoReconnect();
         }
       },
     });
     client = new InlineClient(host, options, url);
+    const ready = options.subscriptionResume ? client.#waitResumeReady() : null;
     host.connect(url, {
       transport: options.transport,
       serverCertificateHashes: options.serverCertificateHashes,
       fetchLocalDevTls: options.fetchLocalDevTls,
       localDevTlsOrigin: options.localDevTlsOrigin,
+      resumeCredential: options.subscriptionResume?.credential,
     });
-    await client.#waitSessionReady();
+    try {
+      await (ready ?? client.#waitSessionReady());
+    } catch (error) {
+      host.dispose();
+      throw error;
+    }
     return client;
   }
 
@@ -770,9 +781,24 @@ class InlineClient implements RclwebClient {
     try {
       this.#sessionReady = false;
       this.#rejectInflight("session reconnected");
-      await this.#host.reconnect(this.#url);
-      await this.#waitSessionReady();
-      await this.#reopenChannels();
+      if (this.#options.subscriptionResume) {
+        const ready = this.#waitResumeReady();
+        try {
+          await this.#host.reconnect(this.#url);
+          await ready;
+        } catch (error) {
+          const failure = error instanceof Error ? error : new Error("subscription resume failed");
+          this.#rejectResumeReady?.(failure);
+          await ready.catch(() => {});
+          this.#host.dispose();
+          this.#options.subscriptionResume.onGap?.(failure);
+          throw failure;
+        }
+      } else {
+        await this.#host.reconnect(this.#url);
+        await this.#waitSessionReady();
+        await this.#reopenChannels();
+      }
     } finally {
       this.#reconnecting = false;
     }
@@ -803,6 +829,22 @@ class InlineClient implements RclwebClient {
     if (this.#sessionReady) return Promise.resolve();
     return new Promise((resolve) => {
       this.#connectWaiters.push(resolve);
+    });
+  }
+
+  #waitResumeReady(): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const finish = (error?: Error) => {
+        clearTimeout(timer);
+        this.#connectWaiters = this.#connectWaiters.filter((entry) => entry !== ok);
+        this.#rejectResumeReady = undefined;
+        if (error) reject(error);
+        else resolve();
+      };
+      const ok = () => finish();
+      const timer = setTimeout(() => finish(new Error("subscription resume handshake timed out")), 8_000);
+      this.#connectWaiters.push(ok);
+      this.#rejectResumeReady = finish;
     });
   }
 
@@ -863,6 +905,13 @@ class InlineClient implements RclwebClient {
   }
 
   #onEvent(event: AppEvent): void {
+    if (event.type === "error" && this.#options.subscriptionResume) {
+      if (this.#rejectResumeReady) this.#rejectResumeReady(new Error(event.message));
+      else if (event.message === "subscription_resume_sequence_gap") {
+        this.#host.dispose();
+        this.#options.subscriptionResume.onGap?.(new Error(event.message));
+      }
+    }
     switch (event.type) {
       case "dynamicSchema":
         this.#dynamicSchemas.receive(event.correlation, event.data, event.message);
@@ -2459,7 +2508,15 @@ export async function connect(
   const wasmUrl = resolvedOptions.wasmUrl
     ? String(resolvedOptions.wasmUrl)
     : defaultWasmUrl();
-  if (resolvedOptions.inline) {
+  if (resolvedOptions.subscriptionResume) {
+    if (resolved.transport !== "websocket") throw new Error("subscription resume requires WebSocket");
+    const target = new URL(resolved.url);
+    if (target.protocol !== "wss:" &&
+        !["localhost", "127.0.0.1", "[::1]"].includes(target.hostname)) {
+      throw new Error("subscription resume requires wss outside loopback");
+    }
+  }
+  if (resolvedOptions.inline || resolvedOptions.subscriptionResume) {
     const response = await fetch(wasmUrl);
     if (!response.ok) {
       throw new Error(`failed to fetch wasm: ${response.status}`);

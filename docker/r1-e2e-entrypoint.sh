@@ -33,6 +33,12 @@ if [[ "${1:-}" == embedded-ros-test ]]; then
     embedded_ros_contexts_shutdown_independently_on_one_host -- --exact --nocapture
 fi
 
+if [[ "${1:-}" == subscription-resume-test ]]; then
+  export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+  exec cargo test --locked --release -p rclwebd --features ros --test subscription_resume \
+    real_jazzy_dds_subscription_survives_transport_loss -- --ignored --exact --nocapture
+fi
+
 cleanup() {
   if [[ -n "${TALKER_PID:-}" ]]; then
     kill "${TALKER_PID}" >/dev/null 2>&1 || true
