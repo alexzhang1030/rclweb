@@ -978,11 +978,22 @@ fn frame_payload_bytes(inbound: &Bytes, frame: &rclweb::DecodedFrame<'_>) -> Byt
 
 /// Drive one connection to completion: bootstrap, session, channels, samples.
 pub async fn run_connection<T: Transport, B: RosBackend>(
-  mut transport: T,
+  transport: T,
   backend: &B,
   config: &GatewayConfig,
   active: ActiveTransport,
 ) {
+  run_connection_until(transport, backend, config, active, std::future::pending()).await;
+}
+
+pub(crate) async fn run_connection_until<T: Transport, B: RosBackend>(
+  mut transport: T,
+  backend: &B,
+  config: &GatewayConfig,
+  active: ActiveTransport,
+  shutdown: impl Future<Output = ()> + Send,
+) {
+  tokio::pin!(shutdown);
   // Deep enough that ROS take rarely blocks on try_send; the write queue is
   // the budgeted latest-wins surface (sample_queue_depth / max_bytes).
   let depth = config.sample_queue_depth.max(1);
@@ -994,6 +1005,7 @@ pub async fn run_connection<T: Transport, B: RosBackend>(
   let mut conn = ConnState::new(config, active);
   loop {
     tokio::select! {
+        () = &mut shutdown => break,
         inbound = transport.recv() => {
             let Some(Ok(bytes)) = inbound else {
                 break;

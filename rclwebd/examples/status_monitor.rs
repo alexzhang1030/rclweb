@@ -5,13 +5,10 @@ use axum::extract::{Path as RoutePath, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
-use rclwebd::ros::RclBackend;
-use rclwebd::{
-  AclMode, AclOperation, AclPolicy, AclRule, GatewayConfig, OpsState, SUPPORT_ROW_J_FT,
-};
+use rclwebd::ros::EmbeddedRosRuntime;
+use rclwebd::{AclMode, AclOperation, AclPolicy, AclRule, GatewayConfig, SUPPORT_ROW_J_FT};
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 
 // The public browser SDK opens channels in ROS domain 0.
 const SDK_DOMAIN_ID: u8 = 0;
@@ -83,7 +80,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
   }
 
-  let backend = Arc::new(RclBackend::spawn(SDK_DOMAIN_ID)?);
+  let runtime = EmbeddedRosRuntime::start("status_monitor", gateway_config())?;
+  let session_router = runtime.session_router();
   let listener = tokio::net::TcpListener::bind(
     std::env::var("RCLWEB_STATUS_BIND").unwrap_or_else(|_| "127.0.0.1:4173".to_owned()),
   )
@@ -92,11 +90,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .route("/", get(|| async { Html(include_str!("status_monitor.html")) }))
     .route("/sdk/{*asset}", get(sdk_asset))
     .with_state(assets)
-    .merge(rclwebd::session_router(Arc::new(gateway_config()), backend, Arc::new(OpsState::new())));
+    .merge(session_router);
   println!("status-monitor: http://{} (Jazzy, ROS domain {SDK_DOMAIN_ID})", listener.local_addr()?);
   axum::serve(listener, app)
     .with_graceful_shutdown(async {
       let _ = tokio::signal::ctrl_c().await;
+      if let Err(error) = runtime.shutdown().await {
+        eprintln!("status monitor shutdown: {error}");
+      }
     })
     .await?;
   Ok(())

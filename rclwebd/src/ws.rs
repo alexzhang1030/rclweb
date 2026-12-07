@@ -50,8 +50,8 @@ struct OperationsRouteState {
   ops: Arc<OpsState>,
 }
 
-struct WsTransport {
-  socket: WebSocket,
+pub(crate) struct WsTransport {
+  pub(crate) socket: WebSocket,
 }
 
 impl Transport for WsTransport {
@@ -197,7 +197,7 @@ async fn metrics(State(state): State<OperationsRouteState>) -> Response {
     .into_response()
 }
 
-async fn gateway_headers(
+pub(crate) async fn gateway_headers(
   State(config): State<Arc<GatewayConfig>>,
   request: Request,
   next: Next,

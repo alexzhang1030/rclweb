@@ -447,7 +447,11 @@ pub struct TestClient {
 
 impl TestClient {
   pub async fn connect(addr: &str) -> Self {
-    let (ws, _) = connect_async(format!("ws://{addr}/ws")).await.expect("websocket connect");
+    Self::connect_path(addr, "/ws").await
+  }
+
+  pub async fn connect_path(addr: &str, path: &str) -> Self {
+    let (ws, _) = connect_async(format!("ws://{addr}{path}")).await.expect("websocket connect");
     Self { ws, session: Session::new(Role::Client), control_seq_out: 0 }
   }
 
