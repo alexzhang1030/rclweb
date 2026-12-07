@@ -12,7 +12,7 @@ use crate::backend::{
   ActionInbound, BackendError, ChannelSpec, EntityId, GraphEndpointInfo, GraphNodeInfo, GraphView,
   RosBackend, ServiceRequest, SubscriptionSample,
 };
-use crate::config::{SUPPORT_ROW_J_FT, support_row_from_env};
+use crate::config::support_row_from_env;
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::sync::mpsc::{SyncSender, sync_channel};
@@ -415,9 +415,18 @@ fn map_pump_error(err: BackendError) -> super::rcl::RclError {
 
 fn check_adapter_probe() -> Result<(), BackendError> {
   // Same resolution as main.rs (explicit row wins, else derived from the
-  // sourced env — ADR 0018) so the probe and SessionReady agree. A resolution
-  // error falls back to J-FT; the compatibility check below still fails it.
-  let row = support_row_from_env().unwrap_or(SUPPORT_ROW_J_FT);
+  // sourced env — ADR 0018) so the probe and SessionReady agree.
+  let row = support_row_from_env().map_err(|message| BackendError::new(13, message))?;
+  let compiled_distro = env!("RCLWEBD_COMPILED_ROS_DISTRO");
+  if row.ros_distro != compiled_distro {
+    return Err(BackendError::new(
+      13,
+      format!(
+        "ROS ABI mismatch: built for {compiled_distro}, runtime row {} requires {}",
+        row.id, row.ros_distro
+      ),
+    ));
+  }
   let distro = std::env::var("ROS_DISTRO").unwrap_or_else(|_| row.ros_distro.to_owned());
   // Unset RMW_IMPLEMENTATION makes the rmw_implementation shim load the
   // distro default (Fast DDS), so probe that — CY/ZN rows must set the env

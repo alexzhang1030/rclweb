@@ -182,7 +182,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Run native host outside the source workspace
+      - name: Run native host from the candidate crate artifacts
         env:
           ROS_IMAGE: ${{ matrix.image }}
           EXPECTED_ROW: ${{ matrix.row }}

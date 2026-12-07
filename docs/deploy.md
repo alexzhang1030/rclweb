@@ -55,7 +55,11 @@ machine's ROS domain.
 
 ## From source
 
-Needs Rust plus the ROS 2 development libraries for that distro:
+Needs Rust plus the ROS 2 development libraries for that distro.
+On development builds, the native build checks the selected base installation's
+distro marker against `ROS_DISTRO` before linking. Jazzy uses vendored bindings.
+Humble also needs Bash, libclang, and `bindgen-cli`; Cargo generates its FFI from
+the installed Humble headers without modifying the checkout or registry cache.
 
 ```bash
 cargo install rclwebd --features ros
@@ -136,30 +140,35 @@ docker compose -f docker/compose.r1-e2e.yml run --rm e2e embedded-ros-test
 ### Run the external native host smoke
 
 From a matching sourced ROS environment, build and run the same public
-consumer used by CI. The build stages the app in a temporary Cargo workspace;
-it links `rclwebd` with `ros` and only public APIs. Run the executable directly
-rather than via Cargo, so the sourced environment must provide the native
-loader paths. For Humble/Fast DDS, regenerate the FFI against the Humble
-headers before building, as the bundled bindings target Jazzy.
+consumer used by CI. The command creates both candidate `.crate` files locally
+without publishing, then builds an independent Cargo app using just the two
+extracted artifacts. It does not use the checkout as a library dependency.
+Run the output directly so the sourced setup must supply the native loader
+paths. On Humble install libclang and `cargo install --locked --version 0.72.1
+bindgen-cli` before running the build command.
 
 ```bash
-# Source the matching ROS installation first, e.g. /opt/ros/jazzy/setup.bash.
-export ROS_PREFIX="/opt/ros/$ROS_DISTRO"     # adjust for non-apt installs
+# Source /opt/ros/jazzy/setup.bash or /opt/ros/humble/setup.bash first.
+export ROS_PREFIX="/opt/ros/$ROS_DISTRO" # adjust for non-apt installs
 export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST  # Jazzy
-export ROS_LOCALHOST_ONLY=1                    # Humble
-unset RCLWEBD_SUPPORT_ROW
+unset RCLWEBD_SUPPORT_ROW ROS_LOCALHOST_ONLY ROS_AUTOMATIC_DISCOVERY_RANGE
+case "$ROS_DISTRO" in
+  jazzy) export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST; row=J-FT ;;
+  humble) export ROS_LOCALHOST_ONLY=1; row=H-FT ;;
+  *) echo "Use ROS 2 Jazzy or Humble" >&2; exit 1 ;;
+esac
 bash scripts/build-external-axum-host.sh /tmp/rclweb-host-smoke
-/tmp/rclweb-host-smoke J-FT                    # use H-FT with Humble bindings
+/tmp/rclweb-host-smoke "$row"
 ```
 
-The smoke checks that the sourced environment selects the expected row,
-two contexts share one host listener, closing one rejects new upgrades on
-its route (HTTP 503), the already-connected sibling still responds, and
-the host's own HTTP route survives both closures. CI runs it on the
-digest-pinned Jazzy and Humble Fast DDS images. The separate Jazzy
-publisher/receiver acceptance test above verifies live DDS traffic and
-domain isolation, which the external-host smoke does not test.
+The consumer checks that the environment selects the expected row and starts
+two native owners on one host listener. Closing one ends its socket and new
+upgrades get HTTP 503. A separate real ROS publisher sends a new sample only
+after that shutdown, and the already-open sibling receives it over the normal
+browser protocol. The host's own HTTP route survives both owners closing.
+CI runs this on the digest-pinned Jazzy and Humble Fast DDS images. It tests
+the candidate artifacts and one live data path, not release publication or
+full support-row qualification.
 
 ## Artifact
 

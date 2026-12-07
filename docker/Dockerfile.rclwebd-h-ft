@@ -1,6 +1,6 @@
 # Humble runtime image for rclwebd (default row H-FT).
 # Digest-pinned base matches docs/support-matrix.md Humble pin.
-# Regenerates vendored rcl bindings against Humble headers before linking so the
+# Generates rcl bindings against Humble headers in Cargo OUT_DIR so the
 # artifact matches the process support row (ADR 0008: one row per process).
 # Builder compiles the gateway with `ros,webtransport` so intranet
 # `RCLWEBD_OFFER_WEBTRANSPORT=1` can start the accept loop. The flag stays
@@ -32,7 +32,7 @@ RUN curl --retry 8 --retry-all-errors --retry-delay 2 --connect-timeout 20 \
       --default-toolchain "$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' /tmp/rust-toolchain.toml)" \
       --profile minimal \
   && . "$HOME/.cargo/env" \
-  && cargo install bindgen-cli --locked
+  && cargo install --locked --version 0.72.1 bindgen-cli
 ENV PATH="/root/.cargo/bin:${PATH}"
 
 WORKDIR /src
@@ -41,7 +41,6 @@ ENV ROS_PREFIX=/opt/ros/humble
 ENV AMENT_PREFIX_PATH=/opt/ros/humble
 ENV RCLWEBD_SUPPORT_ROW=H-FT
 RUN . /opt/ros/humble/setup.sh \
-  && ROS_PREFIX=/opt/ros/humble bash scripts/generate-rcl-bindings.sh \
   && cargo build --locked -p rclwebd --features ros,webtransport --release
 
 FROM ${ROS_IMAGE}
