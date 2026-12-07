@@ -95,7 +95,10 @@ source. The SDK calls it on each connection and does not put credentials
 in URLs or persist them. Only loopback permits cleartext WebSocket.
 The gateway must enable the profile with `RCLWEBD_SUBSCRIPTION_RESUME=1`
 and configure OIDC. Embedded hosts can set `offer_subscription_resume`
-on their `GatewayConfig`. The experimental browser path uses the inline host.
+on their `GatewayConfig`. Only J-FT (Jazzy / Fast DDS) supports this profile.
+Other rows keep ordinary sessions and do not negotiate resume, even with the
+flag enabled. Leave `subscriptionResume` unset on those rows to use ordinary
+reconnect. The experimental browser path uses the inline host.
 
 The same gateway owner retains at most 32 frames/256 KiB for 15 seconds
 after disconnect. Missing or expired history, an incompatible gateway,

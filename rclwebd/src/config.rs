@@ -170,7 +170,8 @@ pub struct GatewayConfig {
   pub auth_mode: crate::auth::AuthMode,
   /// Required when [`Self::auth_mode`] is `Oidc`.
   pub oidc: Option<crate::auth::OidcSettings>,
-  /// Enable the bounded, authenticated subscription-only WS resume profile.
+  /// Enable bounded, authenticated subscription-only WS resume on J-FT.
+  /// Other support rows retain ordinary session behavior.
   pub offer_subscription_resume: bool,
   /// OpenChannel authorization. Default [`crate::acl::AclMode::Off`] admits
   /// every channel (R1–R3). `enforce` is opt-in default-deny.

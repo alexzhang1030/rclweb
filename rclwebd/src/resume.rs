@@ -1,7 +1,7 @@
 //! Single-owner, same-process handoff for an authenticated receiver.
 
 use crate::backend::SubscriptionSample;
-use crate::config::GatewayConfig;
+use crate::config::{GatewayConfig, SUPPORT_ROW_J_FT};
 use crate::connection::ChannelRuntime;
 use rclweb::{CborValue, EffectiveLimits, ServerHello, Session};
 use std::{collections::HashMap, sync::Mutex, time::Duration};
@@ -105,6 +105,7 @@ impl ResumeRegistry {
     config.auth_mode == crate::auth::AuthMode::Oidc
       && config.oidc.is_some()
       && config.offer_subscription_resume
+      && config.support_row == SUPPORT_ROW_J_FT
   }
 
   pub(crate) fn detach(

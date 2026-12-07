@@ -231,6 +231,60 @@ async fn capability_is_absent_for_legacy_or_anonymous_configuration() {
   }
 }
 
+#[tokio::test]
+async fn unverified_rows_keep_ordinary_authenticated_sessions() {
+  use rclweb::schema_identity_for_type;
+  use rclwebd::{
+    SUPPORT_ROW_H_CY, SUPPORT_ROW_H_FT, SUPPORT_ROW_H_ZN, SUPPORT_ROW_J_CY, SUPPORT_ROW_J_ZN,
+  };
+
+  let jwt = mint_hs256_token(FIXTURE_KEY, ISSUER, AUDIENCE, "alice");
+  let type_name = "rclweb_cdr_interfaces/msg/PrimitiveScalars";
+  for row in
+    [SUPPORT_ROW_H_FT, SUPPORT_ROW_H_CY, SUPPORT_ROW_H_ZN, SUPPORT_ROW_J_CY, SUPPORT_ROW_J_ZN]
+  {
+    let mut config = config(AuthMode::Oidc, true);
+    config.support_row = row;
+    let (addr, backend) = start_gateway_with_config(config).await;
+    let mut client = TestClient::connect(&addr).await;
+    let mut hello = TestClient::default_hello();
+    hello.extension_capabilities.push(1);
+    let BootstrapRecord::ServerHello(hello) = client.bootstrap(&hello).await else {
+      panic!("selected gateway expected for {}", row.id);
+    };
+    assert!(!hello.extension_capabilities.contains(&1), "{}", row.id);
+    client
+      .send_control(&TestClient::authenticate_msg_with(&corr(1), "token", jwt.as_bytes()))
+      .await;
+    let (bytes, result) = client.recv_ingested().await.unwrap();
+    assert!(result.entered_ready, "{}", row.id);
+    assert_eq!(control(&bytes).1.get(&8), Some(&CborValue::Text(row.id.into())));
+    let (_, result) = client.recv_ingested().await.unwrap();
+    assert!(result.graph_snapshot.is_some());
+
+    let (scheme, value) =
+      schema_identity_for_type(type_name, row.schema_scheme()).unwrap().unwrap();
+    client
+      .send_control(&TestClient::open_topic_msg_on_row(
+        &corr(2),
+        8,
+        1,
+        "/ordinary_publish",
+        type_name,
+        1,
+        0,
+        row.id,
+        &scheme,
+        &value,
+      ))
+      .await;
+    let (_, effects) = client.recv_ingested().await.unwrap();
+    assert_eq!(effects.channel_failed, None, "{}", row.id);
+    assert_eq!(client.session.channel_state(8), rclweb::ChannelState::Active, "{}", row.id);
+    assert_eq!(backend.created.lock().unwrap()[0].topic, "/ordinary_publish");
+  }
+}
+
 #[cfg(feature = "ros")]
 #[tokio::test]
 #[ignore = "requires a sourced ROS 2 Jazzy/Fast DDS environment"]

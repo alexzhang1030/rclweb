@@ -16,6 +16,8 @@
 //!   but leave this off (intranet / lab, not production PKI).
 //! - `RCLWEBD_WT_BIND` — UDP bind (default: HTTP bind host + port 4433)
 //! - `RCLWEBD_AUTH_MODE` — `off` (default) or `oidc` (JWT; requires issuer/keys)
+//! - `RCLWEBD_SUBSCRIPTION_RESUME` — opt-in authenticated WS subscription resume
+//!   on J-FT (Jazzy / Fast DDS); ignored on other support rows and without OIDC.
 //! - `RCLWEBD_OIDC_ISSUER` / `RCLWEBD_OIDC_AUDIENCE` — required in `oidc` mode
 //! - `RCLWEBD_OIDC_HS_SECRET` or `RCLWEBD_OIDC_JWKS` / `RCLWEBD_OIDC_JWKS_PATH`
 //! - `RCLWEBD_ACL_MODE` — `off` (default) or `enforce` (default-deny OpenChannel)
