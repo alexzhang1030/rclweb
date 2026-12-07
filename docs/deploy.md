@@ -179,6 +179,38 @@ waits for entity cleanup, but cannot retract samples already queued by DDS.
 Shutting down either owner also stops the route and does not stop external
 publishers. See [the native acceptance fixture](../examples/shadow-topic/).
 
+### Compare two shadow consumers
+
+To compare software on the same observation, use three distinct DDS domains:
+the live source and two independent shadow owners. Start a native downstream
+consumer in each shadow domain, then attach exactly two branches:
+
+```rust
+let (a, b) = source.attach_shadow_comparison(&baseline, &candidate, ShadowTopicSpec {
+    source_topic: "/lab/temperature",
+    type_name: "std_msgs/msg/String",
+    expected_rihs: operator_pinned_rihs,
+}).await?;
+// In each domain, the downstream consumer reads /rclweb_shadow/lab/temperature.
+// Compare its application output against the other domain by input sequence.
+a.detach().await?; // b keeps receiving; the native source is untouched.
+b.detach().await?;
+```
+
+Both destinations must pass the schema, discovery and QoS checks before
+forwarding begins. There is one native source subscription. Each branch owns
+its destination entity and four-sample queue. Publishing to a slow or
+detached target does not wait on the source fanout or affect the healthy
+target. The host cannot add additional branches implicitly.
+
+`comparison_stats()` reports a branch's current forwarding status, successful
+native publishes and local full-queue drops. These are coverage signals,
+not acknowledgment by downstream readers. Compare only matching application
+sequences; flag missing pairs rather than treating them as equal. No output is
+fed back into the source. [The native fixture](../examples/shadow-comparison/)
+runs two independent consumers with deliberately different results and checks
+that one continues to produce fresh results after the other detaches.
+
 ### Run the external native host smoke
 
 From a matching sourced ROS environment, build and run the same public
