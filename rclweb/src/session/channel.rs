@@ -175,6 +175,10 @@ impl ChannelTable {
     Self::default()
   }
 
+  pub(crate) fn consumed_count(&self) -> usize {
+    self.entries.len()
+  }
+
   /// Lifecycle view; unknown ids report [`ChannelState::Unused`].
   #[must_use]
   pub fn state(&self, id: u32) -> ChannelState {
@@ -200,6 +204,27 @@ impl ChannelTable {
     self
       .entries
       .insert(id, ChannelEntry { state: ChannelState::Pending, operation_kind, open_correlation });
+  }
+
+  /// Retain the consumed-ID ledger but activate only explicitly validated
+  /// read-only subscription channels. An earlier failed/closed ID may never
+  /// be reopened by a resume result.
+  pub(crate) fn resumed_subscriptions(&self, ids: &[u32]) -> Option<Self> {
+    let mut next = self.clone();
+    for entry in next.entries.values_mut() {
+      entry.state = ChannelState::Closed;
+    }
+    for id in ids {
+      let original = self.entries.get(id)?;
+      if original.state != ChannelState::Active
+        || original.operation_kind != OperationKind::TopicSubscribe
+        || next.state(*id) == ChannelState::Active
+      {
+        return None;
+      }
+      next.set_state(*id, ChannelState::Active);
+    }
+    Some(next)
   }
 
   pub fn set_state(&mut self, id: u32, state: ChannelState) {

@@ -41,7 +41,7 @@ Live gates are the engineering evidence. A row becomes **Qualified** only after 
 
 Do not treat a green corpus or a green e2e job as **Qualified**.
 
-**Do not stamp Qualified.** Continue the work. Proven today: live Jazzy talker e2e, committed corpus for all six rows, foundation CI, Jazzy and Humble images. Still open for a later review: browser / Playwright runner, soak and large-cloud duration, production TLS, SessionResume (parked in v0.1). Auth / SROS2 are out of scope.
+**Do not stamp Qualified.** Continue the work. Proven today: live Jazzy talker e2e, committed corpus for all six rows, foundation CI, Jazzy and Humble images. Still open for a later review: browser / Playwright runner, soak and large-cloud duration, production TLS, general SessionResume (limited authenticated Jazzy subscription smoke only). Auth / SROS2 are out of scope.
 
 ## ROS base images
 

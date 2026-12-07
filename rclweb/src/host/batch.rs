@@ -270,6 +270,22 @@ fn decode_command(bytes: &[u8], offset: &mut usize, cmd: u8) -> Result<AppComman
       let rihs = read_u16_string(bytes, offset)?;
       Ok(AppCommand::RequestDynamicTopicSchema { correlation, type_name, rihs })
     }
+    40 => {
+      if *offset + 19 > bytes.len() {
+        return Err(BatchError::Truncated);
+      }
+      let reconnect = bytes[*offset] != 0;
+      let mut correlation = [0u8; 16];
+      correlation.copy_from_slice(&bytes[*offset + 1..*offset + 17]);
+      let size = read_u16(bytes, *offset + 17) as usize;
+      *offset += 19;
+      if *offset + size > bytes.len() {
+        return Err(BatchError::Truncated);
+      }
+      let token = bytes[*offset..*offset + size].to_vec();
+      *offset += size;
+      Ok(AppCommand::StartSubscriptionResume { reconnect, correlation, token })
+    }
     CMD_AUTHENTICATE => {
       if *offset + 16 + 2 > bytes.len() {
         return Err(BatchError::Truncated);
@@ -904,7 +920,7 @@ fn phase_to_u8(phase: SessionPhase) -> u8 {
     SessionPhase::AwaitClientHello => 0,
     SessionPhase::AwaitServerHello => 1,
     SessionPhase::SelectedAwaitAuthenticate => 2,
-    SessionPhase::SelectedAwaitSessionReady => 3,
+    SessionPhase::SelectedAwaitSessionReady | SessionPhase::SelectedAwaitResumeResult => 3,
     SessionPhase::Ready => 4,
     SessionPhase::BootstrapFailed => 5,
     SessionPhase::Failed => 6,
@@ -949,6 +965,12 @@ fn encode_command(out: &mut Vec<u8>, cmd: &AppCommand) {
     AppCommand::Start { transferable_arraybuffer, webtransport } => {
       out.extend_from_slice(&[CMD_START, 0, 0, 0]);
       out.extend_from_slice(&[u8::from(*transferable_arraybuffer), u8::from(*webtransport), 0, 0]);
+    }
+    AppCommand::StartSubscriptionResume { reconnect, correlation, token } => {
+      out.extend_from_slice(&[40, 0, 0, 0, u8::from(*reconnect)]);
+      out.extend_from_slice(correlation);
+      write_u16(out, token.len() as u16);
+      out.extend_from_slice(token);
     }
     AppCommand::Authenticate { correlation, scheme, token } => {
       out.extend_from_slice(&[CMD_AUTHENTICATE, 0, 0, 0]);

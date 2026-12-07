@@ -14,11 +14,12 @@
 //!   a consistent connection state (for example a server recording its own
 //!   `ChannelReady` before emitting samples).
 //!
-//! Fresh ready path only: Authenticate → SessionReady. SessionResume kinds are
-//! protocol violations without capability `1` (parked). R3-01 adds Service /
-//! Action opcodes (with `OPERATION_ID`) and GraphSnapshot / GraphDelta effects.
+//! Fresh Authenticate → SessionReady and negotiated SessionResume entry are
+//! mutually exclusive. Hosts own credential validation, channel restoration,
+//! and replay. This state machine only validates wire order and correlation.
 
 mod channel;
+mod replay;
 mod state;
 mod transition;
 
@@ -26,6 +27,7 @@ mod transition;
 mod tests;
 
 pub use channel::{ChannelEntry, ChannelResult, ChannelState, ChannelTable, OperationKind};
+pub use replay::{ReplayError, ReplayHistory};
 pub use state::{Role, SessionPhase};
 pub use transition::{
   FIELD_BASE_GENERATION, FIELD_CHANNEL_ID, FIELD_CHANNEL_RESULT, FIELD_CORRELATION_ID,
@@ -57,6 +59,12 @@ impl Session {
     self.inner.phase
   }
 
+  /// Count all consumed channel IDs, including ones refused or closed.
+  #[must_use]
+  pub fn consumed_channel_count(&self) -> usize {
+    self.inner.channels.consumed_count()
+  }
+
   /// Lifecycle state for `id`; unknown ids are [`ChannelState::Unused`].
   #[must_use]
   pub fn channel_state(&self, id: u32) -> ChannelState {
@@ -72,6 +80,23 @@ impl Session {
   #[must_use]
   pub fn graph_generation(&self) -> Option<u64> {
     self.inner.graph_generation
+  }
+
+  /// Stage the prior ready session's consumed-channel ledger for a resume
+  /// response, without granting any channel access. The host must first
+  /// authenticate the previous session and independently validate cursors.
+  /// After an accepted, correlated result only explicitly resumed active
+  /// topic subscriptions become usable; all other consumed IDs stay retired.
+  pub fn prepare_resume_from(&mut self, prior: &Self) -> Result<(), ProtocolError> {
+    if self.inner.phase != SessionPhase::SelectedAwaitResumeResult
+      || prior.inner.phase != SessionPhase::Ready
+      || self.inner.role != prior.inner.role
+      || self.inner.resume_source.is_some()
+    {
+      return Err(ProtocolError::protocol_violation("session_resume_source_invalid", 0, 25));
+    }
+    self.inner.resume_source = Some((prior.inner.channels.clone(), prior.inner.graph_generation));
+    Ok(())
   }
 
   /// Apply a bootstrap record received from the peer.

@@ -146,6 +146,9 @@ jobs:
       - name: Verify two native Jazzy contexts in one host
         run: docker compose -f docker/compose.r1-e2e.yml run --rm e2e embedded-ros-test
 
+      - name: Resume one subscription across a real Jazzy DDS disconnect
+        run: docker compose -f docker/compose.r1-e2e.yml run --rm e2e subscription-resume-test
+
       - name: Verify the checked native shadow route across Jazzy domains
         run: >-
           docker compose -f docker/compose.r1-e2e.yml run --rm --entrypoint bash e2e

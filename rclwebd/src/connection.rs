@@ -10,22 +10,24 @@
 
 use crate::backend::{
   ActionInbound, BackendError, ChannelSpec, EntityId, GraphEndpointInfo, RosBackend,
-  ServiceRequest, SubscriptionSample,
+  ServiceRequest, SubscriptionContinuity, SubscriptionSample,
 };
 use crate::budgets::SampleWriteQueue;
 use crate::config::{ActiveTransport, GatewayConfig, new_session_id};
 use crate::control;
 use crate::qos::{RequestedQos, resolve_effective};
+use crate::resume::{self, ResumeRegistry};
 use bytes::Bytes;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use rclweb::protocol::bootstrap::CAP_DYNAMIC_JAZZY_TOPIC;
 use rclweb::protocol::control::{
   CONTROL_KIND_AUTHENTICATE, CONTROL_KIND_CLOSE_CHANNEL, CONTROL_KIND_ERROR,
   CONTROL_KIND_HEARTBEAT, CONTROL_KIND_OPEN_CHANNEL, CONTROL_KIND_SCHEMA_REQUEST,
+  CONTROL_KIND_SESSION_RESUME,
 };
 use rclweb::protocol::extension::{OPERATION_ID_EXTENSION_TYPE, R2wpExtension};
 use rclweb::protocol::frame::{FLAG_RETAINED, FLAG_ROS_RELIABLE};
-use rclweb::session::OperationKind;
+use rclweb::session::{OperationKind, ReplayHistory};
 use rclweb::{
   BootstrapErrorRecord, BootstrapRecord, CborValue, ControlMessage, FrameHeader, FrameOptions,
   FramePayload, OPCODE_ACTION_CANCEL, OPCODE_ACTION_FEEDBACK, OPCODE_ACTION_GOAL,
@@ -67,7 +69,8 @@ pub trait Transport: Send {
   fn close(&mut self) -> impl Future<Output = ()> + Send;
 }
 
-struct ChannelRuntime {
+pub(crate) struct ChannelRuntime {
+  resume: Option<RetainedChannel>,
   kind: OperationKind,
   entity: EntityId,
   reliable: bool,
@@ -79,6 +82,11 @@ struct ChannelRuntime {
   op_seq_out: HashMap<[u8; 16], u64>,
   /// Per-(operation_id) inbound sequences for service/action requests.
   op_seq_in: HashMap<[u8; 16], u64>,
+}
+
+struct RetainedChannel {
+  history: ReplayHistory<Bytes>,
+  continuity: SubscriptionContinuity,
 }
 
 struct ConnState<'a> {
@@ -97,6 +105,7 @@ struct ConnState<'a> {
   last_schema_request: Option<Instant>,
   /// Effective identity from Authenticate (SessionReady field 21); ACL input.
   subject: String,
+  resume_id: Option<resume::ResumeId>,
   pending_action_goals: HashSet<(u32, [u8; 16])>,
   pending_action_cancels: HashSet<(u32, [u8; 16])>,
 }
@@ -160,6 +169,7 @@ impl<'a> ConnState<'a> {
       last_dynamic_graph: None,
       last_schema_request: None,
       subject: crate::auth::ANONYMOUS_SUBJECT.to_owned(),
+      resume_id: None,
       pending_action_goals: HashSet::new(),
       pending_action_cancels: HashSet::new(),
     }
@@ -250,6 +260,7 @@ impl<'a> ConnState<'a> {
     sample_tx: &mpsc::Sender<SubscriptionSample>,
     service_tx: &mpsc::Sender<ServiceRequest>,
     action_tx: &mpsc::Sender<ActionInbound>,
+    offer_resume: bool,
   ) -> Outcome {
     let mut outcome = Outcome::default();
     if self.session.phase().is_terminal() {
@@ -257,14 +268,14 @@ impl<'a> ConnState<'a> {
       return outcome;
     }
     if !self.session.phase().in_selected_plane() {
-      self.handle_bootstrap(bytes.as_ref(), &mut outcome);
+      self.handle_bootstrap(bytes.as_ref(), &mut outcome, offer_resume);
       return outcome;
     }
     self.handle_frame(bytes, backend, sample_tx, service_tx, action_tx, &mut outcome).await;
     outcome
   }
 
-  fn handle_bootstrap(&mut self, bytes: &[u8], outcome: &mut Outcome) {
+  fn handle_bootstrap(&mut self, bytes: &[u8], outcome: &mut Outcome, offer_resume: bool) {
     let record = match parse_bootstrap(bytes) {
       Ok(record) => record,
       Err(err) => {
@@ -282,22 +293,27 @@ impl<'a> ConnState<'a> {
       return;
     };
     match control::negotiate_server_hello(hello, self.config, self.active) {
-      Ok(server_hello) => match encode_server_hello(&server_hello) {
-        Ok(response) => {
-          let recorded = self
-            .session
-            .record_send_bootstrap(&BootstrapRecord::ServerHello(server_hello.clone()))
-            .is_ok();
-          debug_assert!(recorded, "server hello failed to record");
-          if !recorded {
-            outcome.close = true;
-            return;
-          }
-          self.server_hello = Some(server_hello);
-          outcome.outbound.push(Bytes::from(response));
+      Ok(mut server_hello) => {
+        if offer_resume && hello.extension_capabilities.contains(&resume::CAPABILITY) {
+          server_hello.extension_capabilities.insert(0, resume::CAPABILITY);
         }
-        Err(_) => outcome.close = true,
-      },
+        match encode_server_hello(&server_hello) {
+          Ok(response) => {
+            let recorded = self
+              .session
+              .record_send_bootstrap(&BootstrapRecord::ServerHello(server_hello.clone()))
+              .is_ok();
+            debug_assert!(recorded, "server hello failed to record");
+            if !recorded {
+              outcome.close = true;
+              return;
+            }
+            self.server_hello = Some(server_hello);
+            outcome.outbound.push(Bytes::from(response));
+          }
+          Err(_) => outcome.close = true,
+        }
+      }
       Err(code) => {
         self.push_bootstrap_error(outcome, code, "hello_negotiation_failed");
       }
@@ -558,7 +574,13 @@ impl<'a> ConnState<'a> {
         let scheme = field_text(msg, 16).unwrap_or("");
         let token = field_bytes(msg, 17).unwrap_or(&[]);
         let decision = crate::auth::authenticate(self.config, scheme, token);
-        if !decision.allow {
+        if !decision.allow
+          || (self
+            .server_hello
+            .as_ref()
+            .is_some_and(|hello| hello.extension_capabilities.contains(&resume::CAPABILITY))
+            && (scheme != "token" || decision.subject.is_empty()))
+        {
           let err = control::session_error_with_correlation(
             correlation,
             crate::auth::AUTHENTICATION_FAILED,
@@ -574,6 +596,9 @@ impl<'a> ConnState<'a> {
         };
         self.subject = decision.subject.clone();
         let session_id = new_session_id();
+        if server_hello.extension_capabilities.contains(&resume::CAPABILITY) {
+          self.resume_id = Some(session_id);
+        }
         let ready = control::session_ready(
           self.config,
           &server_hello,
@@ -659,6 +684,11 @@ impl<'a> ConnState<'a> {
     } else {
       None
     };
+    if self.resume_id.is_some() && self.session.consumed_channel_count() > 64 {
+      self.push_control(outcome, &control::session_error(13, "resume_channel_id_budget_exhausted"));
+      outcome.close = true;
+      return;
+    }
     if let Some((code, reason)) = failure {
       let reply = control::channel_ready_error(&correlation, channel_id, code, reason);
       self.push_control(outcome, &reply);
@@ -722,7 +752,40 @@ impl<'a> ConnState<'a> {
       type_name: type_name.clone(),
       qos: effective,
     };
+    let retained = if self.resume_id.is_some() {
+      if kind != OperationKind::TopicSubscribe
+        || !effective.reliable
+        || !effective.transient_local
+        || effective.keep_all
+        || effective.depth > resume::RETAINED_FRAMES as u32
+        || !self.channels.is_empty()
+      {
+        let reply = control::channel_ready_error(
+          &correlation,
+          channel_id,
+          12,
+          "resume_profile_requires_one_reliable_transient_subscription",
+        );
+        self.push_control(outcome, &reply);
+        return;
+      }
+      Some(RetainedChannel {
+        history: ReplayHistory::new(resume::RETAINED_FRAMES, resume::RETAINED_BYTES),
+        continuity: SubscriptionContinuity::default(),
+      })
+    } else {
+      None
+    };
     let created = match kind {
+      OperationKind::TopicSubscribe if retained.is_some() => {
+        backend
+          .create_tracked_subscription(
+            &spec,
+            sample_tx.clone(),
+            retained.as_ref().expect("retained").continuity.clone(),
+          )
+          .await
+      }
       OperationKind::TopicSubscribe => backend.create_subscription(&spec, sample_tx.clone()).await,
       OperationKind::TopicPublish => backend.create_publisher(&spec).await,
       OperationKind::ServiceClient => backend.create_client(&spec).await,
@@ -744,6 +807,7 @@ impl<'a> ConnState<'a> {
         self.channels.insert(
           channel_id,
           ChannelRuntime {
+            resume: retained,
             kind,
             entity,
             reliable,
@@ -1047,6 +1111,121 @@ impl<'a> ConnState<'a> {
     Some(Bytes::from(frame_buf))
   }
 
+  /// Record the newest sample before the physical send, so a send failure
+  /// cannot lose an accepted gateway sequence across detach.
+  fn retain_live_sample(&mut self, sample: SubscriptionSample) -> Option<Bytes> {
+    let channel_id = sample.channel_id;
+    let frame_cost = sample.frame_buf.capacity();
+    let retained = self.channels.get(&channel_id)?.resume.as_ref()?;
+    let runtime = self.channels.get(&channel_id)?;
+    if runtime.seq_out == u64::MAX {
+      retained.continuity.mark_gap();
+      return None;
+    }
+    // The new physical transport cannot receive a sample larger than its
+    // negotiated message bound. Do not claim continuity across that drop.
+    let frame_limit = self.server_hello.as_ref()?.effective_limits.max_message_bytes as usize;
+    if sample.frame_buf.len() > frame_limit {
+      retained.continuity.mark_gap();
+      return None;
+    }
+    let frame = self.frame_sample(sample)?;
+    let retained = self.channels.get_mut(&channel_id)?.resume.as_mut()?;
+    retained.history.push(frame.clone(), frame_cost).ok()?;
+    Some(frame)
+  }
+
+  /// Parse a resume acknowledgement for the deliberately single-channel
+  /// profile; any other shape cannot mutate a detached state.
+  fn resume_ack(msg: &ControlMessage<'_>) -> Option<Option<(u32, u64)>> {
+    let CborValue::Array(acks) = msg.fields.get(&45)? else {
+      return None;
+    };
+    if acks.is_empty() {
+      return Some(None);
+    }
+    let [CborValue::Map(entry)] = acks.as_slice() else {
+      return None;
+    };
+    let [(1, CborValue::Unsigned(id)), (2, CborValue::Unsigned(seq))] = entry.as_slice() else {
+      return None;
+    };
+    Some(Some((u32::try_from(*id).ok()?, *seq)))
+  }
+
+  async fn claim_resume(
+    &mut self,
+    registry: &ResumeRegistry,
+    frame: &rclweb::DecodedFrame<'_>,
+    outcome: &mut Outcome,
+  ) -> Option<(resume::Snapshot, Option<(u32, u64)>)> {
+    if self.session.ingest_frame(frame).is_err() || frame.sequence != 0 || self.control_seq_in != 0
+    {
+      let err = ProtocolError::protocol_violation("invalid_resume_entry", 0, 25);
+      self.fail_session(outcome, &err);
+      return None;
+    }
+    self.control_seq_in = 1;
+    let FramePayload::Control(msg) = &frame.payload else {
+      return None;
+    };
+    let correlation = field_bytes(msg, 2).unwrap_or(&control::ZERO_CORRELATION);
+    let reject = |conn: &mut Self, outcome: &mut Outcome, reason| {
+      conn.push_control(outcome, &control::resume_result(correlation, Err(reason)));
+      outcome.close = true;
+    };
+    let scheme = field_text(msg, 16).unwrap_or("");
+    let token = field_bytes(msg, 17).unwrap_or(&[]);
+    if scheme != "token"
+      || token.len() > 16_384
+      || self.config.auth_mode != crate::auth::AuthMode::Oidc
+    {
+      reject(self, outcome, "resume_unavailable");
+      return None;
+    }
+    let decision = crate::auth::authenticate(self.config, "token", token);
+    if !decision.allow || decision.subject.is_empty() {
+      reject(self, outcome, "resume_unavailable");
+      return None;
+    }
+    let Some(hello) = &self.server_hello else {
+      reject(self, outcome, "resume_unavailable");
+      return None;
+    };
+    let id = field_bytes(msg, 42).and_then(|id| resume::ResumeId::try_from(id).ok());
+    let generation = field_uint(msg, 14);
+    let ack = Self::resume_ack(msg);
+    let (Some(id), Some(generation), Some(ack)) = (id, generation, ack) else {
+      reject(self, outcome, "resume_unavailable");
+      return None;
+    };
+    let binding = resume::Binding::new(self.config, &decision.subject, hello, generation);
+    if !binding.matches_wire(&msg.fields) {
+      reject(self, outcome, "resume_unavailable");
+      return None;
+    }
+    let snapshot = match registry.claim(&id, &binding, ack).await {
+      Ok(snapshot) => snapshot,
+      Err(reason) => {
+        reject(self, outcome, reason);
+        return None;
+      }
+    };
+    self.subject = decision.subject;
+    self.resume_id = Some(id);
+    self.graph_generation = Some(generation);
+    if self.session.prepare_resume_from(&snapshot.prior_session).is_err() {
+      // Return the claimed state to the caller for destruction; never leave
+      // the native entity disconnected from a task that owns cleanup.
+      reject(self, outcome, "resume_unavailable");
+    } else {
+      let response =
+        control::resume_result(correlation, Ok((snapshot.channel_id, snapshot.channel.seq_out)));
+      self.push_control(outcome, &response);
+    }
+    Some((snapshot, ack))
+  }
+
   /// Admit a subscription sample into the write queue with budget policy.
   fn admit_sample(&mut self, sample: SubscriptionSample, queue: &mut SampleWriteQueue) {
     let Some(runtime) = self.channels.get(&sample.channel_id) else {
@@ -1269,17 +1448,32 @@ pub async fn run_connection<T: Transport, B: RosBackend>(
 }
 
 pub(crate) async fn run_connection_until<T: Transport, B: RosBackend>(
-  mut transport: T,
+  transport: T,
   backend: &B,
   config: &GatewayConfig,
   active: ActiveTransport,
   shutdown: impl Future<Output = ()> + Send,
 ) {
+  run_connection_scoped(transport, backend, config, active, shutdown, None).await;
+}
+
+pub(crate) async fn run_connection_scoped<T: Transport, B: RosBackend>(
+  mut transport: T,
+  backend: &B,
+  config: &GatewayConfig,
+  active: ActiveTransport,
+  shutdown: impl Future<Output = ()> + Send,
+  registry: Option<&ResumeRegistry>,
+) {
   tokio::pin!(shutdown);
   // Deep enough that ROS take rarely blocks on try_send; the write queue is
   // the budgeted latest-wins surface (sample_queue_depth / max_bytes).
   let depth = config.sample_queue_depth.max(1);
-  let (sample_tx, mut sample_rx) = mpsc::channel::<SubscriptionSample>(depth);
+  // Opt-in native ingress has its own count bound, independent of the
+  // ordinary queue settings; an overflowing producer marks continuity lost.
+  let sample_depth = if registry.is_some() { depth.min(8) } else { depth };
+  let (mut sample_tx, mut sample_rx) = mpsc::channel::<SubscriptionSample>(sample_depth);
+  let mut detached = false;
   let (service_tx, mut service_rx) = mpsc::channel::<ServiceRequest>(depth);
   let (action_tx, mut action_rx) = mpsc::channel::<ActionInbound>(depth);
   let mut write_queue =
@@ -1333,10 +1527,60 @@ pub(crate) async fn run_connection_until<T: Transport, B: RosBackend>(
         }
         inbound = transport.recv() => {
             let Some(Ok(bytes)) = inbound else {
+                detached = true;
                 break;
             };
+            if let Some(registry) = registry
+                && conn.session.phase().in_selected_plane()
+                && let Ok(frame) = parse_frame(&bytes, Some(&conn.frame_options))
+                && matches!(&frame.payload, FramePayload::Control(msg) if msg.kind == CONTROL_KIND_SESSION_RESUME)
+            {
+                let mut outcome = Outcome::default();
+                let snapshot = conn.claim_resume(registry, &frame, &mut outcome).await;
+                let mut replay = Vec::new();
+                if let Some((snapshot, ack)) = snapshot {
+                    sample_tx = snapshot.sample_sender;
+                    sample_rx = snapshot.samples;
+                    let channel_id = snapshot.channel_id;
+                    let channel = snapshot.channel;
+                    if !outcome.close {
+                        let retained = channel.resume.as_ref().expect("detached subscription");
+                        match retained.history.after(ack.map(|(_, seq)| seq)) {
+                            Ok(frames) => replay.extend(frames.cloned()),
+                            Err(_) => outcome.close = true, // must have been rejected before claim
+                        }
+                    }
+                    conn.channels.insert(channel_id, channel);
+                }
+                let mut failed = false;
+                for bytes in outcome.outbound {
+                    if transport.send(bytes).await.is_err() {
+                        failed = true;
+                        break;
+                    }
+                }
+                if outcome.close || failed {
+                    // If the accepted result itself did not arrive, a new
+                    // transport may retry within a fresh bounded detach window.
+                    detached = failed && !outcome.close;
+                    break;
+                }
+                for original in replay {
+                    let mut bytes = bytes::BytesMut::from(original.as_ref());
+                    let flag_bytes: [u8; 2] = [bytes[2], bytes[3]];
+                    let flags = u16::from_be_bytes(flag_bytes) | FLAG_RETAINED;
+                    bytes[2..4].copy_from_slice(&flags.to_be_bytes());
+                    if transport.send(bytes.freeze()).await.is_err() {
+                        detached = true;
+                        break;
+                    }
+                }
+                if detached { break; }
+                continue;
+            }
+            let offer_resume = registry.is_some() && backend.supports_tracked_subscription();
             let mut outcome = conn
-                .handle_inbound(&bytes, backend, &sample_tx, &service_tx, &action_tx)
+                .handle_inbound(&bytes, backend, &sample_tx, &service_tx, &action_tx, offer_resume)
                 .await;
             if let Some(work) = outcome.action_work.take() {
                 action_work.push(async move {
@@ -1356,6 +1600,7 @@ pub(crate) async fn run_connection_until<T: Transport, B: RosBackend>(
                 }
             }
             if outcome.close || send_failed {
+                detached = send_failed && !outcome.close;
                 break;
             }
             if flush_write_queue(&mut transport, &mut write_queue)
@@ -1369,6 +1614,15 @@ pub(crate) async fn run_connection_until<T: Transport, B: RosBackend>(
             let Some(sample) = sample else {
                 break;
             };
+            if conn.channels.get(&sample.channel_id).is_some_and(|c| c.resume.is_some()) {
+                if let Some(bytes) = conn.retain_live_sample(sample)
+                    && transport.send(bytes).await.is_err()
+                {
+                    detached = true;
+                    break;
+                }
+                continue;
+            }
             conn.admit_sample(sample, &mut write_queue);
             if flush_write_queue(&mut transport, &mut write_queue)
                 .await
@@ -1398,7 +1652,67 @@ pub(crate) async fn run_connection_until<T: Transport, B: RosBackend>(
     }
   }
   drop(action_work);
-  transport.close().await;
+  let _ = tokio::time::timeout(std::time::Duration::from_secs(1), transport.close()).await;
+  // A detached native owner must not keep the old TCP socket alive. Chromium
+  // waits for the close handshake and underlying transport to finish.
+  drop(transport);
+  if detached
+    && let Some(registry) = registry
+    && let Some(id) = conn.resume_id
+    && let Some(hello) = &conn.server_hello
+    && let Some(graph) = conn.graph_generation
+    && conn.session.phase().is_ready()
+    && conn.channels.len() == 1
+  {
+    let binding = resume::Binding::new(config, &conn.subject, hello, graph);
+    let deadline = tokio::time::Instant::now() + resume::GRACE;
+    if let Some((generation, mut claimant)) = registry.detach(id, binding, deadline) {
+      loop {
+        tokio::select! {
+          biased;
+          () = &mut shutdown => break,
+          () = tokio::time::sleep_until(deadline) => break,
+          claim = &mut claimant => {
+            if let Ok(claim) = claim {
+              // Frames already accepted by the bounded native inbox are
+              // part of the retained suffix at handoff, not a live frame.
+              for _ in 0..sample_depth {
+                let Ok(sample) = sample_rx.try_recv() else { break; };
+                conn.retain_live_sample(sample);
+              }
+              let (&channel_id, channel) = conn.channels.iter().next().expect("one channel");
+              let Some(retained) = &channel.resume else {
+                let _ = claim.answer.send(Err("resume_unavailable"));
+                break;
+              };
+              let cursor = claim.ack.map(|(_, seq)| seq);
+              let valid_channel = claim.ack.is_none_or(|(id, _)| id == channel_id);
+              let complete = !retained.continuity.has_gap() && retained.history.after(cursor).is_ok();
+              if !valid_channel || !complete || tokio::time::Instant::now() >= deadline {
+                let _ = claim.answer.send(Err("resume_gap_or_expired"));
+                break;
+              }
+              let snapshot = resume::Snapshot {
+                prior_session: conn.session.clone(),
+                channel_id,
+                channel: conn.channels.remove(&channel_id).expect("one channel"),
+                samples: sample_rx,
+                sample_sender: sample_tx,
+              };
+              if let Err(Ok(snapshot)) = claim.answer.send(Ok(snapshot)) {
+                backend.destroy(snapshot.channel.entity).await;
+              }
+              registry.remove(&id, generation);
+              return;
+            }
+            break;
+          }
+          Some(sample) = sample_rx.recv() => { conn.retain_live_sample(sample); }
+        }
+      }
+      registry.remove(&id, generation);
+    }
+  }
   conn.teardown(backend).await;
 }
 

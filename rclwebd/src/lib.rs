@@ -22,6 +22,7 @@ pub mod control;
 pub mod local_dev_tls;
 pub mod ops;
 pub mod qos;
+mod resume;
 #[cfg(feature = "ros")]
 pub mod ros;
 pub mod telemetry;
