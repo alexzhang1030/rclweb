@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "rclweb-external-axum-host"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.97.1"
+publish = false
+
+[dependencies]
+axum = "=0.8.9"
+futures-util = { version = "=0.3.34", default-features = false, features = ["sink", "std"] }
+rclwebd = { path = "__RCLWEB_ROOT__/rclwebd", features = ["ros"] }
+tokio = { version = "=1.53.1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = "=0.30.0"
+
+[[bin]]
+name = "rclweb-external-axum-host"
+path = "main.rs"
