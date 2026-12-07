@@ -203,6 +203,9 @@ jobs:
           docker compose -f docker/compose.r1-e2e.yml up --build --detach custom-interfaces
           RCLWEB_CHROME_NO_SANDBOX=1 bun examples/status-monitor/smoke.ts http://127.0.0.1:4174/ --custom-interfaces
           RCLWEB_CHROME_NO_SANDBOX=1 bun examples/status-monitor/smoke.ts http://127.0.0.1:4174/stale/ --custom-interfaces --expect-schema-rejection
+          if [[ "$RCLWEBD_SUPPORT_ROW" == J-FT ]]; then
+            RCLWEB_CHROME_NO_SANDBOX=1 bun examples/status-monitor/smoke.ts http://127.0.0.1:4174/discover/ --custom-interfaces --expect-discovery
+          fi
 
   external-host-smoke:
     name: external-host-smoke (${{ matrix.row }})

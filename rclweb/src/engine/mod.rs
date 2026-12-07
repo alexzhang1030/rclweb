@@ -29,11 +29,14 @@ use crate::cdr::{
 use crate::protocol::bootstrap::{
   BufferCapabilities, ClientHello, RequestedLimits, TransportCapabilities,
 };
-use crate::protocol::bootstrap::{CAP_CHECKED_TOPIC_BUNDLE, CAP_CHECKED_TOPIC_RIHS};
+use crate::protocol::bootstrap::{
+  CAP_CHECKED_TOPIC_BUNDLE, CAP_CHECKED_TOPIC_RIHS, CAP_DYNAMIC_JAZZY_TOPIC,
+};
 use crate::protocol::cbor::CborValue;
 use crate::protocol::control::{
   CONTROL_KIND_CHANNEL_READY, CONTROL_KIND_ERROR, CONTROL_KIND_GRAPH_DELTA,
-  CONTROL_KIND_GRAPH_SNAPSHOT, CONTROL_KIND_HEARTBEAT, CONTROL_KIND_SESSION_READY,
+  CONTROL_KIND_GRAPH_SNAPSHOT, CONTROL_KIND_HEARTBEAT, CONTROL_KIND_SCHEMA_REQUEST,
+  CONTROL_KIND_SCHEMA_RESPONSE, CONTROL_KIND_SESSION_READY,
 };
 use crate::protocol::extension::{OPERATION_ID_EXTENSION_TYPE, R2wpExtension};
 use crate::protocol::frame::{
@@ -53,9 +56,20 @@ use crate::types::{
 };
 use bytes::Bytes;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const HEARTBEAT_INTERVAL_MS: u64 = 15_000;
+const MAX_DYNAMIC_SCHEMA_BYTES: usize = 32 * 1024;
+const MAX_DYNAMIC_SCHEMA_INFLIGHT: usize = 16;
+const MAX_DYNAMIC_SCHEMA_REQUESTS: usize = 64;
+const DYNAMIC_SCHEMA_TIMEOUT_MS: u64 = 5_000;
+
+#[derive(Debug)]
+struct PendingSchema {
+  type_name: String,
+  rihs: String,
+  deadline: Option<u64>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingKind {
@@ -148,6 +162,9 @@ pub struct ClientEngine {
   support_row_id: String,
   checked_topic_rihs: bool,
   checked_topic_bundle: bool,
+  dynamic_jazzy_topic: bool,
+  pending_schemas: HashMap<[u8; 16], PendingSchema>,
+  seen_schema_requests: HashSet<[u8; 16]>,
   started: bool,
   closed: bool,
   last_timer_ms: Option<u64>,
@@ -182,6 +199,9 @@ impl ClientEngine {
       support_row_id: "J-FT".to_owned(),
       checked_topic_rihs: false,
       checked_topic_bundle: false,
+      dynamic_jazzy_topic: false,
+      pending_schemas: HashMap::new(),
+      seen_schema_requests: HashSet::new(),
       started: false,
       closed: false,
       last_timer_ms: None,
@@ -260,7 +280,11 @@ impl ClientEngine {
     } else {
       body(self, &mut outcome);
       self.sweep_released(&mut outcome);
-      outcome.next_deadline_ms = self.next_heartbeat_ms;
+      outcome.next_deadline_ms = self
+        .next_heartbeat_ms
+        .into_iter()
+        .chain(self.pending_schemas.values().filter_map(|request| request.deadline))
+        .min();
     }
     self.telemetry.poll_turns = self.telemetry.poll_turns.saturating_add(1);
     #[cfg(not(target_arch = "wasm32"))]
@@ -305,7 +329,11 @@ impl ClientEngine {
             shared_arraybuffer: false,
           },
           requested_limits: RequestedLimits::default(),
-          extension_capabilities: vec![CAP_CHECKED_TOPIC_RIHS, CAP_CHECKED_TOPIC_BUNDLE],
+          extension_capabilities: vec![
+            CAP_CHECKED_TOPIC_RIHS,
+            CAP_CHECKED_TOPIC_BUNDLE,
+            CAP_DYNAMIC_JAZZY_TOPIC,
+          ],
         };
         match encode_client_hello(&hello) {
           Ok(bytes) => {
@@ -321,6 +349,9 @@ impl ClientEngine {
         if !self.push_control(&msg, outcome) {
           self.fail(outcome, 1, "authenticate_encode_failed");
         }
+      }
+      AppCommand::RequestDynamicTopicSchema { correlation, type_name, rihs } => {
+        self.request_dynamic_schema(*correlation, type_name, rihs, outcome);
       }
       AppCommand::OpenCheckedTopic {
         correlation,
@@ -622,10 +653,130 @@ impl ClientEngine {
         self.active_actions.remove(channel_id);
       }
       AppCommand::Close => {
+        self.reject_pending_schemas(outcome, "dynamic schema session closed");
         self.closed = true;
         outcome.events.push(AppEvent::Closed { phase: self.session.phase() });
       }
     }
+  }
+
+  fn request_dynamic_schema(
+    &mut self,
+    correlation: [u8; 16],
+    type_name: &str,
+    rihs: &str,
+    outcome: &mut PollOutcome,
+  ) {
+    let reject = |outcome: &mut PollOutcome, message: &str| {
+      outcome.events.push(AppEvent::DynamicSchema {
+        correlation,
+        data: Vec::new(),
+        message: message.to_owned(),
+      });
+    };
+    if !self.session.phase().is_ready() || !self.dynamic_jazzy_topic {
+      reject(outcome, "dynamic Jazzy topics are not supported by this gateway");
+      return;
+    }
+    let mut segments = type_name.split('/');
+    let valid_segment = |part: Option<&str>| {
+      part.is_some_and(|part| {
+        !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+      })
+    };
+    if correlation == [0; 16]
+      || type_name.len() > 256
+      || !valid_segment(segments.next())
+      || segments.next() != Some("msg")
+      || !valid_segment(segments.next())
+      || segments.next().is_some()
+      || !valid_dynamic_rihs(rihs)
+    {
+      reject(outcome, "invalid dynamic schema request");
+      return;
+    }
+    // A correlation is single-use even after a timeout; a late response can
+    // never be mistaken for a newer request.
+    if self.seen_schema_requests.contains(&correlation) {
+      return;
+    }
+    if self.pending_schemas.len() >= MAX_DYNAMIC_SCHEMA_INFLIGHT
+      || self.seen_schema_requests.len() >= MAX_DYNAMIC_SCHEMA_REQUESTS
+    {
+      reject(outcome, "dynamic schema request budget exhausted");
+      return;
+    }
+    let message = CborValue::Map(vec![
+      (1, CborValue::Unsigned(u64::from(CONTROL_KIND_SCHEMA_REQUEST))),
+      (2, CborValue::Bytes(Cow::Borrowed(&correlation))),
+      (
+        3,
+        CborValue::Map(vec![
+          (1, CborValue::Text(Cow::Borrowed(crate::types::SCHEME_REP2011_RIHS))),
+          (2, CborValue::Text(Cow::Borrowed(rihs))),
+        ]),
+      ),
+      (4, CborValue::Text(Cow::Borrowed(type_name))),
+    ]);
+    if !self.push_control(&message, outcome) {
+      reject(outcome, "dynamic schema request could not be sent");
+      return;
+    }
+    self.seen_schema_requests.insert(correlation);
+    self.pending_schemas.insert(
+      correlation,
+      PendingSchema {
+        type_name: type_name.to_owned(),
+        rihs: rihs.to_owned(),
+        deadline: self.last_timer_ms.map(|now| now.saturating_add(DYNAMIC_SCHEMA_TIMEOUT_MS)),
+      },
+    );
+  }
+
+  fn complete_dynamic_schema(
+    &mut self,
+    fields: &std::collections::BTreeMap<u64, CborValue<'_>>,
+    outcome: &mut PollOutcome,
+  ) {
+    let Some(CborValue::Bytes(correlation)) = fields.get(&2) else {
+      return;
+    };
+    let Ok(correlation) = <[u8; 16]>::try_from(correlation.as_ref()) else {
+      return;
+    };
+    let Some(request) = self.pending_schemas.remove(&correlation) else {
+      return;
+    };
+    let matches = field_text(fields, 4) == Some(request.type_name.as_str())
+      && matches!(fields.get(&3), Some(CborValue::Map(identity))
+        if map_field_text(identity, 1) == Some(crate::types::SCHEME_REP2011_RIHS)
+          && map_field_text(identity, 2) == Some(request.rihs.as_str()));
+    let (data, message) = if !matches {
+      (Vec::new(), "dynamic schema response identity mismatch".to_owned())
+    } else if let Some(CborValue::Map(error)) = fields.get(&15) {
+      (Vec::new(), map_field_text(error, 51).unwrap_or("dynamic schema unavailable").to_owned())
+    } else if field_text(fields, 8) != Some(self.support_row_id.as_str())
+      || field_uint(fields, 5) != Some(1)
+      || field_uint(fields, 6) != Some(0)
+    {
+      (Vec::new(), "dynamic schema response row, encoding or generation mismatch".to_owned())
+    } else {
+      match fields.get(&26) {
+        Some(CborValue::Bytes(data))
+          if !data.is_empty() && data.len() <= MAX_DYNAMIC_SCHEMA_BYTES =>
+        {
+          (data.to_vec(), String::new())
+        }
+        _ => (Vec::new(), "dynamic schema response exceeds description bounds".to_owned()),
+      }
+    };
+    outcome.events.push(AppEvent::DynamicSchema { correlation, data, message });
+  }
+
+  fn reject_pending_schemas(&mut self, outcome: &mut PollOutcome, message: &str) {
+    outcome.events.extend(self.pending_schemas.drain().map(|(correlation, _)| {
+      AppEvent::DynamicSchema { correlation, data: Vec::new(), message: message.to_owned() }
+    }));
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -1060,6 +1211,9 @@ impl ClientEngine {
         };
         self.checked_topic_rihs = negotiated(CAP_CHECKED_TOPIC_RIHS);
         self.checked_topic_bundle = negotiated(CAP_CHECKED_TOPIC_BUNDLE);
+        self.dynamic_jazzy_topic = support_row.starts_with('J')
+          && self.checked_topic_rihs
+          && negotiated(CAP_DYNAMIC_JAZZY_TOPIC);
         // SessionReady carries served domains as array key 10.
         let domain_id = field_domain(fields).unwrap_or(0);
         let gateway_instance_id = field_text(fields, 7).unwrap_or("").to_owned();
@@ -1068,6 +1222,7 @@ impl ClientEngine {
           self.next_heartbeat_ms = Some(now.saturating_add(HEARTBEAT_INTERVAL_MS));
         }
       }
+      CONTROL_KIND_SCHEMA_RESPONSE => self.complete_dynamic_schema(fields, outcome),
       CONTROL_KIND_CHANNEL_READY => {
         let channel_id =
           effects.channel_failed.or_else(|| field_uint(fields, 29).map(|v| v as u32)).unwrap_or(0);
@@ -1163,7 +1318,7 @@ impl ClientEngine {
         outcome.events.push(AppEvent::GraphSnapshot {
           generation,
           nodes_json: graph_nodes_json(fields),
-          endpoints_json: graph_endpoints_json(fields),
+          endpoints_json: graph_endpoints_json(fields, self.dynamic_jazzy_topic),
         });
       }
       CONTROL_KIND_GRAPH_DELTA if effects.graph_delta.is_some() => {
@@ -1329,6 +1484,19 @@ impl ClientEngine {
 
   fn handle_timer(&mut self, now_ms: u64, outcome: &mut PollOutcome) {
     self.last_timer_ms = Some(now_ms);
+    self.pending_schemas.retain(|correlation, request| {
+      let deadline =
+        *request.deadline.get_or_insert_with(|| now_ms.saturating_add(DYNAMIC_SCHEMA_TIMEOUT_MS));
+      if now_ms < deadline {
+        return true;
+      }
+      outcome.events.push(AppEvent::DynamicSchema {
+        correlation: *correlation,
+        data: Vec::new(),
+        message: "dynamic schema request timed out".to_owned(),
+      });
+      false
+    });
     if !self.session.phase().is_ready() {
       return;
     }
@@ -1416,6 +1584,7 @@ impl ClientEngine {
   }
 
   fn fail(&mut self, outcome: &mut PollOutcome, code: u8, message: &str) {
+    self.reject_pending_schemas(outcome, message);
     self.closed = true;
     outcome.events.push(AppEvent::Error { code, message: message.to_owned() });
     outcome.events.push(AppEvent::Closed { phase: self.session.phase() });
@@ -1645,7 +1814,15 @@ fn graph_nodes_json(fields: &std::collections::BTreeMap<u64, CborValue<'_>>) -> 
   out
 }
 
-fn graph_endpoints_json(fields: &std::collections::BTreeMap<u64, CborValue<'_>>) -> String {
+fn valid_dynamic_rihs(value: &str) -> bool {
+  value != control::DEMO_SCHEMA_HASH
+    && crate::types::key::validate_scheme_value(crate::types::SCHEME_REP2011_RIHS, value).is_ok()
+}
+
+fn graph_endpoints_json(
+  fields: &std::collections::BTreeMap<u64, CborValue<'_>>,
+  dynamic: bool,
+) -> String {
   let Some(CborValue::Array(endpoints)) = fields.get(&23) else {
     return "[]".to_owned();
   };
@@ -1665,7 +1842,7 @@ fn graph_endpoints_json(fields: &std::collections::BTreeMap<u64, CborValue<'_>>)
     let type_name = map_field_text(entries, 3).unwrap_or("");
     let domain_id = map_field_uint(entries, 9).unwrap_or(0);
     out.push_str(&format!(
-            "{{\"id\":\"{}\",\"node_id\":\"{}\",\"name\":\"{}\",\"kind\":{},\"type_name\":\"{}\",\"domain_id\":{}}}",
+            "{{\"id\":\"{}\",\"node_id\":\"{}\",\"name\":\"{}\",\"kind\":{},\"type_name\":\"{}\",\"domain_id\":{}",
             id,
             node_id,
             json_escape(name),
@@ -1673,6 +1850,18 @@ fn graph_endpoints_json(fields: &std::collections::BTreeMap<u64, CborValue<'_>>)
             json_escape(type_name),
             domain_id
         ));
+    if dynamic
+      && kind == 0
+      && let Some(CborValue::Map(identity)) =
+        entries.iter().find_map(|(key, value)| (*key == 4).then_some(value))
+      && map_field_text(identity, 1) == Some(crate::types::SCHEME_REP2011_RIHS)
+      && let Some(rihs) = map_field_text(identity, 2).filter(|rihs| valid_dynamic_rihs(rihs))
+    {
+      out.push_str(",\"schemaRihs\":\"");
+      out.push_str(rihs);
+      out.push('"');
+    }
+    out.push('}');
   }
   out.push(']');
   out

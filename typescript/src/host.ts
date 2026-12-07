@@ -334,6 +334,10 @@ export class IoHost {
     });
   }
 
+  requestDynamicTopicSchema(correlation: Uint8Array, typeName: string, rihs: string): void {
+    this.#enqueue({ type: "command", command: { type: "requestDynamicTopicSchema", correlation, typeName, rihs } });
+  }
+
   subscribe(args: {
     correlation: Uint8Array;
     channelId: number;

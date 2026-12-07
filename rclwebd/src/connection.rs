@@ -18,9 +18,10 @@ use crate::control;
 use crate::qos::{RequestedQos, resolve_effective};
 use bytes::Bytes;
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use rclweb::protocol::bootstrap::CAP_DYNAMIC_JAZZY_TOPIC;
 use rclweb::protocol::control::{
   CONTROL_KIND_AUTHENTICATE, CONTROL_KIND_CLOSE_CHANNEL, CONTROL_KIND_ERROR,
-  CONTROL_KIND_HEARTBEAT, CONTROL_KIND_OPEN_CHANNEL,
+  CONTROL_KIND_HEARTBEAT, CONTROL_KIND_OPEN_CHANNEL, CONTROL_KIND_SCHEMA_REQUEST,
 };
 use rclweb::protocol::extension::{OPERATION_ID_EXTENSION_TYPE, R2wpExtension};
 use rclweb::protocol::frame::{FLAG_RETAINED, FLAG_ROS_RELIABLE};
@@ -34,6 +35,11 @@ use rclweb::{
   encode_server_hello, parse_bootstrap, parse_frame, write_frame_header,
 };
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+const DYNAMIC_GRAPH_REFRESH: Duration = Duration::from_secs(3);
+const DYNAMIC_LOOKUP_TIMEOUT: Duration = Duration::from_millis(250);
+const DYNAMIC_REQUEST_SPACING: Duration = Duration::from_millis(50);
 use tokio::sync::mpsc;
 
 /// Transport failure (connection-fatal).
@@ -86,6 +92,9 @@ struct ConnState<'a> {
   heartbeat_counter: u64,
   channels: HashMap<u32, ChannelRuntime>,
   graph_generation: Option<u64>,
+  dynamic_claims: Vec<(String, String, String)>,
+  last_dynamic_graph: Option<Instant>,
+  last_schema_request: Option<Instant>,
   /// Effective identity from Authenticate (SessionReady field 21); ACL input.
   subject: String,
   pending_action_goals: HashSet<(u32, [u8; 16])>,
@@ -147,6 +156,9 @@ impl<'a> ConnState<'a> {
       heartbeat_counter: 0,
       channels: HashMap::new(),
       graph_generation: None,
+      dynamic_claims: Vec::new(),
+      last_dynamic_graph: None,
+      last_schema_request: None,
       subject: crate::auth::ANONYMOUS_SUBJECT.to_owned(),
       pending_action_goals: HashSet::new(),
       pending_action_cancels: HashSet::new(),
@@ -368,10 +380,148 @@ impl<'a> ConnState<'a> {
         return;
       }
     };
-    let snap = control::graph_snapshot(self.config, &control::ZERO_CORRELATION, generation, &view);
+    let snap = if let Some(topics) = self.dynamic_topics() {
+      let claims = tokio::time::timeout(DYNAMIC_LOOKUP_TIMEOUT, async {
+        let mut claims = Vec::new();
+        let max = self.dynamic_description_limit();
+        for topic in topics {
+          let mut endpoints =
+            view.endpoints.iter().filter(|e| e.name == topic && self.dynamic_visible(e));
+          let Some(e) = endpoints.next() else { continue };
+          if endpoints.any(|other| other.type_name != e.type_name) {
+            continue;
+          }
+          let Ok((hash, description)) = backend.describe_topic_rihs(&e.type_name).await else {
+            continue;
+          };
+          if valid_dynamic_hash(&hash) && !description.is_empty() && description.len() <= max {
+            claims.push((topic, e.type_name.clone(), hash));
+          }
+        }
+        claims
+      })
+      .await
+      .unwrap_or_default();
+      self.dynamic_claims = claims;
+      self.last_dynamic_graph = Some(Instant::now());
+      control::graph_snapshot_with_rihs(
+        self.config,
+        &control::ZERO_CORRELATION,
+        generation,
+        &view,
+        &self.dynamic_claims,
+      )
+    } else {
+      control::graph_snapshot(self.config, &control::ZERO_CORRELATION, generation, &view)
+    };
     if self.push_control(outcome, &snap) {
       self.graph_generation = Some(generation);
     }
+  }
+
+  fn dynamic_topics(&self) -> Option<Vec<String>> {
+    self
+      .server_hello
+      .as_ref()?
+      .extension_capabilities
+      .contains(&CAP_DYNAMIC_JAZZY_TOPIC)
+      .then(control::dynamic_topic_allowlist)
+      .flatten()
+  }
+
+  fn dynamic_description_limit(&self) -> usize {
+    self.server_hello.as_ref().map_or(0, |hello| {
+      (hello
+        .effective_limits
+        .max_control_payload_bytes
+        .min(hello.effective_limits.max_message_bytes) as usize)
+        .saturating_sub(768)
+        .min(control::MAX_DYNAMIC_DESCRIPTION_BYTES)
+    })
+  }
+
+  fn dynamic_visible(&self, e: &GraphEndpointInfo) -> bool {
+    e.kind == 0
+      && e.domain_id == self.config.domain_id
+      && e.type_name.len() <= 256
+      && e.type_name.contains("/msg/")
+      && (!matches!(self.config.acl_mode, crate::acl::AclMode::Enforce)
+        || self.config.acl.as_ref().is_some_and(|policy| {
+          policy.allow(&self.subject, crate::acl::AclOperation::Subscribe, &e.name)
+        }))
+  }
+
+  async fn handle_dynamic_schema<B: RosBackend>(
+    &mut self,
+    msg: &ControlMessage<'_>,
+    backend: &B,
+    outcome: &mut Outcome,
+  ) {
+    let Some(allowed) = self.dynamic_topics() else { return };
+    let Some(correlation) = field_bytes(msg, 2) else { return };
+    let Some(type_name) = field_text(msg, 4) else { return };
+    let Some(identity) = msg.fields.get(&3) else { return };
+    let expected = match identity {
+      CborValue::Map(fields) => {
+        let get = |key| {
+          fields.iter().find_map(|(k, v)| match v {
+            CborValue::Text(text) if *k == key => Some(text.as_ref()),
+            _ => None,
+          })
+        };
+        get(2)
+          .filter(|hash| get(1) == Some(rclweb::SCHEME_REP2011_RIHS) && valid_dynamic_hash(hash))
+      }
+      _ => None,
+    };
+    let now = Instant::now();
+    let spaced = self
+      .last_schema_request
+      .is_none_or(|last| now.duration_since(last) >= DYNAMIC_REQUEST_SPACING);
+    if spaced {
+      self.last_schema_request = Some(now);
+    }
+    let description = if let Some(hash) = expected.filter(|_| spaced) {
+      let max = self.dynamic_description_limit();
+      tokio::time::timeout(DYNAMIC_LOOKUP_TIMEOUT, async {
+        // Only an identity already advertised to this authenticated session
+        // can be fetched, and the authorized topic must still exist.
+        let view = backend.graph_view().await.ok()?;
+        let visible = view.endpoints.iter().any(|e| {
+          e.type_name == type_name
+            && self.dynamic_visible(e)
+            && allowed.contains(&e.name)
+            && self
+              .dynamic_claims
+              .iter()
+              .any(|(topic, typ, prior)| topic == &e.name && typ == type_name && prior == hash)
+            && !view.endpoints.iter().any(|candidate| {
+              candidate.name == e.name
+                && self.dynamic_visible(candidate)
+                && candidate.type_name != type_name
+            })
+        });
+        if !visible {
+          return None;
+        }
+        let (actual, description) = backend.describe_topic_rihs(type_name).await.ok()?;
+        (actual == hash && !description.is_empty() && description.len() <= max)
+          .then_some(description)
+      })
+      .await
+      .ok()
+      .flatten()
+    } else {
+      None
+    };
+    let response = control::dynamic_schema_response(
+      self.config.support_row,
+      correlation,
+      type_name,
+      identity,
+      description.as_deref(),
+    );
+    self.push_control(outcome, &response);
   }
 
   async fn push_graph_delta_for_endpoint(
@@ -436,6 +586,7 @@ impl<'a> ConnState<'a> {
         }
         self.push_graph_snapshot(backend, outcome, 1).await;
       }
+      CONTROL_KIND_SCHEMA_REQUEST => self.handle_dynamic_schema(msg, backend, outcome).await,
       CONTROL_KIND_OPEN_CHANNEL => {
         if let Some(channel_id) = effects.channel_opened {
           self
@@ -454,6 +605,12 @@ impl<'a> ConnState<'a> {
         self.heartbeat_counter += 1;
         let reply = control::heartbeat(self.heartbeat_counter);
         self.push_control(outcome, &reply);
+        if self.dynamic_topics().is_some()
+          && self.last_dynamic_graph.is_none_or(|last| last.elapsed() >= DYNAMIC_GRAPH_REFRESH)
+        {
+          let generation = self.graph_generation.unwrap_or(0).saturating_add(1);
+          self.push_graph_snapshot(backend, outcome, generation).await;
+        }
       }
       CONTROL_KIND_ERROR if effects.session_error => {
         outcome.close = true;
@@ -620,7 +777,8 @@ impl<'a> ConnState<'a> {
           return;
         }
         // Prefer emitting a GraphDelta when the mock graph gains an endpoint.
-        if let Ok(view) = backend.graph_view().await
+        if self.dynamic_topics().is_none()
+          && let Ok(view) = backend.graph_view().await
           && let Some(endpoint) =
             view.endpoints.iter().find(|ep| ep.name == topic && ep.type_name == type_name)
         {
@@ -1024,6 +1182,11 @@ impl<'a> ConnState<'a> {
       backend.destroy(runtime.entity).await;
     }
   }
+}
+
+fn valid_dynamic_hash(hash: &str) -> bool {
+  hash != control::RIHS_DEMO
+    && rclweb::types::key::validate_scheme_value(rclweb::SCHEME_REP2011_RIHS, hash).is_ok()
 }
 
 fn topic_identity_to_verify<'m>(

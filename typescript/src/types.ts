@@ -195,6 +195,7 @@ export type GraphEndpoint = {
   name: string;
   kind?: number;
   type_name?: string;
+  schemaRihs?: string;
   domain_id: number;
 };
 

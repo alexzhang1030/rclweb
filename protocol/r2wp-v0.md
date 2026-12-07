@@ -41,8 +41,7 @@ wire-version bump.
   roots, representation-aware zero-tail).
 
 **Still parked** (design intent in registry/CDDL; semantics may change until
-re-frozen): wire schema exchange (`SchemaRequest`, `SchemaAdvertise`,
-`SchemaResponse`) until a gateway schema-cache path exercises them; `ClockSync`;
+re-frozen): general wire schema exchange outside checked Jazzy topic discovery; `ClockSync`;
 session resume (`SessionResume`, `SessionResumeResult`); and the `MEDIA_CHUNK`,
 `RECORDING_CHUNK`, and `ASSET_CHUNK` payloads.
 Receivers MUST still reject what the validation order rejects. Fixture coverage
@@ -573,6 +572,15 @@ gateway must compare against the bundle bound to the actual loaded native
 artifact and reject unavailable or differing proof before attachment
 (`schema_unavailable`, 10). Lack of the negotiated capability fails locally
 in the client; neither scheme falls back to the demo identity.
+
+Extension capability 6 enables read-only native Jazzy topic schema discovery,
+with capability 4 also negotiated. A gateway can advertise an authoritative
+RIHS in a visible, allowlisted topic graph endpoint. SchemaRequest and
+SchemaResponse use their existing fields; field 26 contains bounded native
+ROS TypeDescription JSON. The exact type and identity must have been
+announced to the session and still be visible under its subscribe ACL and
+domain. The client verifies the response and uses a checked topic OpenChannel.
+This capability grants no publishing or RPC privileges.
 
 ## ChannelReady
 

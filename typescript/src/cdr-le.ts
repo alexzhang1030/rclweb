@@ -36,6 +36,7 @@ export function isGeneratedCdrMsg(
 }
 
 const td = new TextDecoder();
+const strictTd = new TextDecoder("utf-8", { fatal: true });
 
 export class CdrLeReader {
   #view: DataView | null = null;
@@ -165,6 +166,17 @@ export class CdrLeReader {
     const bytes = this.buf.subarray(this.o, this.o + payload);
     this.o += n;
     return td.decode(bytes);
+  }
+
+  /** Strict bounded UTF-8 string for untrusted dynamic samples. */
+  strictStr(maxBytes: number): string {
+    const n = this.u32();
+    if (n === 0 || n - 1 > maxBytes) throw new Error("invalid CDR string size");
+    this.need(n);
+    if (this.buf[this.o + n - 1] !== 0) throw new Error("missing CDR string terminator");
+    const bytes = this.buf.subarray(this.o, this.o + n - 1);
+    this.o += n;
+    return strictTd.decode(bytes);
   }
 
   /**

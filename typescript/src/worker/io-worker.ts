@@ -43,6 +43,7 @@ const pendingAction = new Map<
 const pendingCalls = new Map<string, number>();
 const pendingActionResults = new Map<string, number>();
 const channelTypes = new Map<number, string>();
+const rawDynamic = new Set<number>();
 
 function post(msg: WorkerToMain, transfer: Transferable[] = []): void {
   if (transfer.length > 0) {
@@ -117,6 +118,16 @@ function transferHostCdr(
 function deliverSample(event: SampleAppEvent): void {
   if (!host) return;
   const typeName = channelTypes.get(event.channelId);
+  if (typeName && rawDynamic.has(event.channelId)) {
+    if (transferHostCdr(host, event, { kind: "generated", typeName })) return;
+    const cdr = host.copyPayload(event.payloadPtr, event.payloadLen, event.hostPayload);
+    host.releaseLease(event.leaseId);
+    if (cdr.buffer instanceof ArrayBuffer) {
+      post({ type: "sampleHostCdr", kind: "generated", typeName, channelId: event.channelId,
+        buffer: cdr.buffer, byteOffset: cdr.byteOffset, byteLength: cdr.byteLength }, [cdr.buffer]);
+    }
+    return;
+  }
   if (typeName && isGeneratedMsgType(typeName)) {
     if (transferHostCdr(host, event, { kind: "generated", typeName })) return;
     const copied = host.decodeGenerated(
@@ -461,6 +472,9 @@ self.onmessage = async (ev: MessageEvent<MainToWorker>) => {
                   message: event.message,
                 });
                 break;
+              case "dynamicSchema":
+                post({ ...event, correlation: [...event.correlation] });
+                break;
               case "error":
                 post({ type: "error", message: event.message });
                 break;
@@ -509,6 +523,7 @@ self.onmessage = async (ev: MessageEvent<MainToWorker>) => {
         if (!host) throw new Error("host not initialized");
         if (!connectUrl) throw new Error("reconnect without prior connect");
         connectRequestId = msg.requestId;
+        rawDynamic.clear();
         pendingSubscribe.clear();
         pendingPublish.clear();
         pendingService.clear();
@@ -518,6 +533,11 @@ self.onmessage = async (ev: MessageEvent<MainToWorker>) => {
         await host.reconnect(connectUrl);
         break;
       }
+      case "requestDynamicTopicSchema": {
+        if (!host) throw new Error("host not initialized");
+        host.requestDynamicTopicSchema(Uint8Array.from(msg.correlation), msg.typeName, msg.rihs);
+        break;
+      }
       case "subscribe": {
         if (!host) throw new Error("host not initialized");
         pendingSubscribe.set(msg.channelId, {
@@ -525,6 +545,7 @@ self.onmessage = async (ev: MessageEvent<MainToWorker>) => {
           channelId: msg.channelId,
         });
         channelTypes.set(msg.channelId, msg.typeName);
+        if (msg.rawDynamic) rawDynamic.add(msg.channelId);
         host.subscribe({
           correlation: Uint8Array.from(msg.correlation),
           channelId: msg.channelId,
@@ -580,7 +601,9 @@ self.onmessage = async (ev: MessageEvent<MainToWorker>) => {
       case "unsubscribe": {
         if (!host) throw new Error("host not initialized");
         channelTypes.delete(msg.channelId);
+        rawDynamic.delete(msg.channelId);
         host.unsubscribe(Uint8Array.from(msg.correlation), msg.channelId);
+        post({ type: "ack", requestId: msg.requestId });
         break;
       }
       case "openService": {
@@ -693,6 +716,7 @@ self.onmessage = async (ev: MessageEvent<MainToWorker>) => {
         host?.dispose();
         host = null;
         channelTypes.clear();
+        rawDynamic.clear();
         post({ type: "closed", requestId: msg.requestId });
         break;
       }

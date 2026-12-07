@@ -32,6 +32,10 @@ pub type GraphTopics = Vec<(String, Vec<String>)>;
 
 #[allow(dead_code)]
 enum Command {
+  DescribeTopicRihs {
+    type_name: String,
+    reply: oneshot::Sender<Result<(String, Vec<u8>), BackendError>>,
+  },
   VerifyTopicRihs {
     type_name: String,
     expected_rihs: String,
@@ -186,6 +190,12 @@ impl RclBackend {
 }
 
 impl RosBackend for RclBackend {
+  async fn describe_topic_rihs(&self, type_name: &str) -> Result<(String, Vec<u8>), BackendError> {
+    let (reply, rx) = oneshot::channel();
+    self.send(Command::DescribeTopicRihs { type_name: type_name.to_owned(), reply })?;
+    Self::await_reply(rx).await?
+  }
+
   async fn verify_topic_rihs(
     &self,
     type_name: &str,
@@ -727,6 +737,14 @@ impl Worker {
 
   fn handle(&mut self, commands: &std::sync::mpsc::Receiver<Command>, command: Command) {
     match command {
+      Command::DescribeTopicRihs { type_name, reply } => {
+        let result = typesupport::topic_description_rihs(&type_name).ok_or_else(|| {
+          BackendError::schema_unavailable(
+            "schema_unavailable: installed Jazzy topic type description is unavailable",
+          )
+        });
+        let _ = reply.send(result);
+      }
       Command::VerifyTopicRihs { type_name, expected_rihs, reply } => {
         let result = match typesupport::topic_rihs(&type_name) {
           Some(installed) if installed == expected_rihs => Ok(()),

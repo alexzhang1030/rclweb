@@ -25,6 +25,10 @@ fn text_val(text: &str) -> CborValue<'static> {
 }
 
 fn server_hello_bytes() -> Vec<u8> {
+  server_hello_with_caps(&[])
+}
+
+fn server_hello_with_caps(caps: &[u16]) -> Vec<u8> {
   encode_server_hello(&ServerHello {
     selected_wire_version: 0,
     transport_capabilities: TransportCapabilities {
@@ -42,7 +46,7 @@ fn server_hello_bytes() -> Vec<u8> {
       max_message_bytes: 4 * 1024 * 1024,
       max_control_payload_bytes: 64 * 1024,
     },
-    extension_capabilities: Vec::new(),
+    extension_capabilities: caps.to_vec(),
   })
   .expect("encode server hello")
 }
@@ -56,6 +60,16 @@ fn session_ready_bytes_for_row(
   correlation: &[u8; 16],
   support_row: &str,
   ros_distro: &str,
+) -> Vec<u8> {
+  session_ready_with_caps(seq, correlation, support_row, ros_distro, &[])
+}
+
+fn session_ready_with_caps(
+  seq: u64,
+  correlation: &[u8; 16],
+  support_row: &str,
+  ros_distro: &str,
+  caps: &[u16],
 ) -> Vec<u8> {
   let msg = CborValue::Map(vec![
     (1, CborValue::Unsigned(2)),
@@ -75,7 +89,10 @@ fn session_ready_bytes_for_row(
       CborValue::Map(vec![
         (1, CborValue::Map(vec![(1, CborValue::Bool(false)), (2, CborValue::Bool(true))])),
         (2, CborValue::Map(vec![(1, CborValue::Bool(true)), (2, CborValue::Bool(false))])),
-        (3, CborValue::Array(Vec::new())),
+        (
+          3,
+          CborValue::Array(caps.iter().copied().map(u64::from).map(CborValue::Unsigned).collect()),
+        ),
       ]),
     ),
   ]);
@@ -864,4 +881,120 @@ fn checked_topics_never_open_against_legacy_gateway() {
       _ => false,
     }));
   }
+}
+
+const DYNAMIC_TYPE: &str = "sensor_bench/msg/Reading";
+const DYNAMIC_RIHS: &str =
+  "RIHS01_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn dynamic_request(engine: &mut ClientEngine, id: [u8; 16]) -> super::PollOutcome {
+  engine.poll(vec![HostEvent::Command(AppCommand::RequestDynamicTopicSchema {
+    correlation: id,
+    type_name: DYNAMIC_TYPE.into(),
+    rihs: DYNAMIC_RIHS.into(),
+  })])
+}
+
+fn dynamic_ready() -> ClientEngine {
+  use crate::protocol::bootstrap::{CAP_CHECKED_TOPIC_RIHS, CAP_DYNAMIC_JAZZY_TOPIC};
+  let mut engine = ClientEngine::new();
+  let caps = [CAP_CHECKED_TOPIC_RIHS, CAP_DYNAMIC_JAZZY_TOPIC];
+  engine.poll(vec![HostEvent::Command(AppCommand::Start {
+    transferable_arraybuffer: true,
+    webtransport: false,
+  })]);
+  feed(&mut engine, server_hello_with_caps(&caps));
+  let auth = corr(0xa1);
+  engine.poll(vec![HostEvent::Command(AppCommand::Authenticate {
+    correlation: auth,
+    scheme: "token".into(),
+    token: b"anonymous".to_vec(),
+  })]);
+  feed(&mut engine, session_ready_with_caps(0, &auth, "J-FT", "jazzy", &caps));
+  engine
+}
+
+fn schema_response(seq: u64, id: [u8; 16], hash: &str, data: &[u8]) -> Vec<u8> {
+  let msg = CborValue::Map(vec![
+    (1, CborValue::Unsigned(7)),
+    (2, bytes_val(&id)),
+    (3, CborValue::Map(vec![(1, text_val("rep2011-rihs")), (2, text_val(hash))])),
+    (4, text_val(DYNAMIC_TYPE)),
+    (5, CborValue::Unsigned(1)),
+    (6, CborValue::Unsigned(0)),
+    (8, text_val("J-FT")),
+    (26, bytes_val(data)),
+  ]);
+  encode_control_frame(0, seq, &msg).unwrap()
+}
+
+#[test]
+fn dynamic_schema_requires_negotiation_and_exact_response_identity() {
+  let mut legacy = ClientEngine::new();
+  through_ready(&mut legacy);
+  let unavailable = dynamic_request(&mut legacy, corr(0xb1));
+  assert!(unavailable.outbound.is_empty());
+  assert!(matches!(&unavailable.events[0], AppEvent::DynamicSchema { data, message, .. }
+    if data.is_empty() && message.contains("not supported")));
+
+  let mut engine = dynamic_ready();
+  let req = dynamic_request(&mut engine, corr(0xb1));
+  assert_eq!(req.outbound.len(), 1);
+  let frame = parse_frame(&req.outbound[0].bytes, None).unwrap();
+  assert!(matches!(&frame.payload, FramePayload::Control(msg) if msg.kind == 5));
+
+  let response = feed(&mut engine, schema_response(1, corr(0xb1), DYNAMIC_RIHS, b"{}"));
+  assert!(matches!(&response.events[0], AppEvent::DynamicSchema { data, message, .. }
+    if data == b"{}" && message.is_empty()));
+  let replay = feed(&mut engine, schema_response(2, corr(0xb1), DYNAMIC_RIHS, b"{}"));
+  assert!(replay.events.is_empty());
+
+  dynamic_request(&mut engine, corr(0xb2));
+  let stale = format!("RIHS01_{}", "c".repeat(64));
+  let response = feed(&mut engine, schema_response(3, corr(0xb2), &stale, b"{}"));
+  assert!(matches!(&response.events[0], AppEvent::DynamicSchema { data, message, .. }
+    if data.is_empty() && message.contains("identity mismatch")));
+}
+
+#[test]
+fn dynamic_schema_timeout_and_description_budget_fail_closed() {
+  let mut engine = dynamic_ready();
+  let _ = engine.poll(vec![HostEvent::Timer { now_ms: 100 }]);
+  assert_eq!(dynamic_request(&mut engine, corr(0xc1)).next_deadline_ms, Some(5100));
+  let timed_out = engine.poll(vec![HostEvent::Timer { now_ms: 5100 }]);
+  assert!(matches!(&timed_out.events[0], AppEvent::DynamicSchema { data, message, .. }
+    if data.is_empty() && message.contains("timed out")));
+
+  dynamic_request(&mut engine, corr(0xc2));
+  let oversized = vec![b'x'; 32 * 1024 + 1];
+  let response = feed(&mut engine, schema_response(1, corr(0xc2), DYNAMIC_RIHS, &oversized));
+  assert!(matches!(&response.events[0], AppEvent::DynamicSchema { data, message, .. }
+    if data.is_empty() && message.contains("bounds")));
+}
+
+#[test]
+fn dynamic_graph_uses_only_negotiated_native_topic_rihs() {
+  use std::collections::BTreeMap;
+  let endpoint = |kind: u64, hash: &str| {
+    CborValue::Map(vec![
+      (1, text_val("/bench")),
+      (2, CborValue::Unsigned(kind)),
+      (3, text_val(DYNAMIC_TYPE)),
+      (4, CborValue::Map(vec![(1, text_val("rep2011-rihs")), (2, text_val(hash))])),
+    ])
+  };
+  let fields = BTreeMap::from([(
+    23,
+    CborValue::Array(vec![
+      endpoint(0, DYNAMIC_RIHS),
+      endpoint(0, super::DEMO_SCHEMA_HASH),
+      endpoint(2, DYNAMIC_RIHS),
+    ]),
+  )]);
+  assert!(!super::graph_endpoints_json(&fields, false).contains("schemaRihs"));
+  let checked: serde_json::Value =
+    serde_json::from_str(&super::graph_endpoints_json(&fields, true)).unwrap();
+  assert_eq!(checked[0]["schemaRihs"], DYNAMIC_RIHS);
+  assert!(checked[1].get("schemaRihs").is_none());
+  assert!(checked[2].get("schemaRihs").is_none());
 }

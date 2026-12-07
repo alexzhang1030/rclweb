@@ -6,9 +6,11 @@ import path from "node:path";
 const url = new URL(process.argv[2] ?? "http://127.0.0.1:4173/");
 const customInterfaces = process.argv[3] === "--custom-interfaces";
 const expectSchemaRejection = process.argv[4] === "--expect-schema-rejection";
-const expectedValue = expectSchemaRejection ? "schema-check-rejected"
+const expectDiscovery = process.argv[4] === "--expect-discovery";
+const expectedValue = expectDiscovery ? "stock-sdk-discovered-topic"
+  : expectSchemaRejection ? "schema-check-rejected"
   : customInterfaces ? "topic-service-action-cancel" : "jazzy-monitor-ready";
-const minSamples = expectSchemaRejection ? 0 : customInterfaces ? 4 : 2;
+const minSamples = expectDiscovery ? 1 : expectSchemaRejection ? 0 : customInterfaces ? 4 : 2;
 if (!["127.0.0.1", "localhost"].includes(url.hostname)) {
   throw new Error("status-monitor smoke only accepts a loopback URL");
 }

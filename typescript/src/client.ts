@@ -8,6 +8,8 @@
  * channels. SessionResume stays parked in the v0.1 subset.
  */
 
+import { awaitDiscoveredOpen, discoverIdentity, dynamicIdentity, DynamicTopicSession, type DiscoveredTopic, type DynamicTopicHandler } from "./dynamic-topic-session.ts";
+import type { DynamicTopicDecoder } from "./dynamic-topic-layout.ts";
 import { expectedTopicBundleSha, expectedTopicRihs } from "./generated-codecs.ts";
 import { IoHost } from "./host.ts";
 import {
@@ -239,6 +241,7 @@ export type RclwebSession = {
 
 export type RclwebClient = {
   readonly session: RclwebSession;
+  subscribeDiscovered(topic: string, handler: DynamicTopicHandler, qos: QosOptions): Promise<DiscoveredTopic>;
   /** Browser-engine copy/poll counters (inline host, or last Worker poll). */
   telemetry(): EngineTelemetrySnapshot | null;
   /**
@@ -265,6 +268,7 @@ type ChannelRecord = {
   qos: QosOptions;
   channelId: number;
   handler?: SubscriptionHandler;
+  dynamic?: { rihs: string; decode: DynamicTopicDecoder };
   serviceHandler?: ServiceServerHandler;
   actionHandlers?: ActionServerHandlers;
 };
@@ -309,6 +313,8 @@ async function reopenTrackedChannels(
   },
 ): Promise<void> {
   for (const record of records) {
+    // A new gateway must be discovered and its identity checked anew.
+    if (record.dynamic) continue;
     switch (record.kind) {
       case "subscribe": {
         const sub = await ops.subscribe(
@@ -510,6 +516,7 @@ class InlineClient implements RclwebClient {
       topic: string;
       typeName: string;
       qos: QosOptions;
+      dynamic?: { rihs: string; decode: DynamicTopicDecoder };
     }
   >();
   #pendingPubs = new Map<
@@ -557,6 +564,7 @@ class InlineClient implements RclwebClient {
   #actionStatus = new Map<number, ActionStatusHandler>();
   #actionServerHandlers = new Map<number, ActionServerHandlers>();
   #graphHandlers = new Set<GraphHandler>();
+  #dynamicSchemas = new DynamicTopicSession();
   #graph: GraphView = { generation: 0, nodes: [], endpoints: [] };
   #connectWaiters: Array<() => void> = [];
   #reconnectAttempts = 0;
@@ -597,6 +605,7 @@ class InlineClient implements RclwebClient {
       },
       onClosed() {
         if (client.#reconnecting) return;
+        client.#dynamicSchemas.reset();
         client.#rejectInflight("session closed");
         if (client.#options.reconnect && client.#url) {
           void client.#autoReconnect();
@@ -706,11 +715,31 @@ class InlineClient implements RclwebClient {
     }
   }
 
+  async subscribeDiscovered(topic: string, handler: DynamicTopicHandler, qos: QosOptions): Promise<DiscoveredTopic> {
+    const selected = await discoverIdentity(() => this.#graph, topic);
+    const decode = await this.#dynamicSchemas.load(selected, (correlation) => {
+      this.#host.requestDynamicTopicSchema(correlation, selected.typeName, selected.rihs);
+      this.#host.flushSync();
+    });
+    const current = dynamicIdentity(this.#graph, topic);
+    if (current.typeName !== selected.typeName || current.rihs !== selected.rihs) {
+      throw new Error("topic identity changed during discovery");
+    }
+    const sub = await awaitDiscoveredOpen(this.#subscribe(topic, selected.typeName, qos, undefined, { rihs: selected.rihs, decode }));
+    sub.onMessage((message) => handler(message as Record<string, unknown>));
+    return {
+      topic, typeName: selected.typeName, schemaRihs: selected.rihs,
+      destroy: async () => { if (this.#channels.has(sub.channelId)) await sub.unsubscribe(); },
+    };
+  }
+
   async reconnect(): Promise<void> {
     if (!this.#url) {
       throw new Error("reconnect requires a live WebSocket url");
     }
     this.#reconnecting = true;
+    this.#dynamicSchemas.reset();
+    this.#graph = { generation: 0, nodes: [], endpoints: [] };
     try {
       this.#sessionReady = false;
       this.#rejectInflight("session reconnected");
@@ -723,6 +752,7 @@ class InlineClient implements RclwebClient {
   }
 
   async close(): Promise<void> {
+    this.#dynamicSchemas.reset();
     this.#options = { ...this.#options, reconnect: false };
     this.#rejectInflight("session closed");
     this.#host.dispose();
@@ -807,6 +837,9 @@ class InlineClient implements RclwebClient {
 
   #onEvent(event: AppEvent): void {
     switch (event.type) {
+      case "dynamicSchema":
+        this.#dynamicSchemas.receive(event.correlation, event.data, event.message);
+        break;
       case "sessionReady":
         this.#sessionReady = true;
         for (const w of this.#connectWaiters.splice(0)) w();
@@ -823,6 +856,7 @@ class InlineClient implements RclwebClient {
           topic,
           typeName,
           qos: pending.qos,
+          dynamic: pending.dynamic,
           channelId,
         });
         const sub: Subscription = {
@@ -832,7 +866,12 @@ class InlineClient implements RclwebClient {
           onMessage: (handler) => {
             this.#sampleSinks.set(
               channelId,
-              bindSampleSink(this.#host, typeName, handler),
+              pending.dynamic ? (event) => {
+                const cdr = this.#host.copyPayload(event.payloadPtr, event.payloadLen, event.hostPayload);
+                const data = pending.dynamic!.decode(cdr);
+                this.#host.releaseLease(event.leaseId);
+                if (data) handler(data, NOOP_LEASE);
+              } : bindSampleSink(this.#host, typeName, handler),
             );
             const rec = this.#channels.get(channelId);
             if (rec) rec.handler = handler;
@@ -1188,6 +1227,7 @@ class InlineClient implements RclwebClient {
     typeName: string,
     qos: QosOptions,
     reuseChannelId?: number,
+    dynamic?: { rihs: string; decode: DynamicTopicDecoder },
   ): Promise<Subscription> {
     const channelId = reuseChannelId ?? this.#nextChannel++;
     const depth = qos.depth ?? DEFAULT_QOS_DEPTH;
@@ -1198,14 +1238,15 @@ class InlineClient implements RclwebClient {
         topic,
         typeName,
         qos,
+        dynamic,
       });
       this.#host.subscribe({
         correlation: corrTag(0xb0 + (channelId & 0x0f)),
         channelId,
         topic,
         typeName,
-        rihs: expectedTopicRihs(typeName),
-        bundleSha: expectedTopicBundleSha(typeName),
+        rihs: dynamic?.rihs ?? expectedTopicRihs(typeName),
+        bundleSha: dynamic ? undefined : expectedTopicBundleSha(typeName),
         qosReliability: qos.reliability ?? 1,
         qosDepth: depth,
       });
@@ -1411,6 +1452,7 @@ class WorkerClient implements RclwebClient {
   #channels = new Map<number, ChannelRecord>();
   #telemetry: EngineTelemetrySnapshot | null = null;
   #graphHandlers = new Set<GraphHandler>();
+  #dynamicSchemas = new DynamicTopicSession();
   #graph: GraphView = { generation: 0, nodes: [], endpoints: [] };
   #session: RclwebSession;
   #reconnectAttempts = 0;
@@ -1493,8 +1535,28 @@ class WorkerClient implements RclwebClient {
     }
   }
 
+  async subscribeDiscovered(topic: string, handler: DynamicTopicHandler, qos: QosOptions): Promise<DiscoveredTopic> {
+    const selected = await discoverIdentity(() => this.#graph, topic);
+    const decode = await this.#dynamicSchemas.load(selected, (correlation) => {
+      this.#worker.postMessage({ type: "requestDynamicTopicSchema", correlation: [...correlation],
+        typeName: selected.typeName, rihs: selected.rihs } satisfies MainToWorker);
+    });
+    const current = dynamicIdentity(this.#graph, topic);
+    if (current.typeName !== selected.typeName || current.rihs !== selected.rihs) {
+      throw new Error("topic identity changed during discovery");
+    }
+    const sub = await awaitDiscoveredOpen(this.#subscribe(topic, selected.typeName, qos, undefined, { rihs: selected.rihs, decode }));
+    sub.onMessage((message) => handler(message as Record<string, unknown>));
+    return {
+      topic, typeName: selected.typeName, schemaRihs: selected.rihs,
+      destroy: async () => { if (this.#channels.has(sub.channelId)) await sub.unsubscribe(); },
+    };
+  }
+
   async reconnect(): Promise<void> {
     this.#reconnecting = true;
+    this.#dynamicSchemas.reset();
+    this.#graph = { generation: 0, nodes: [], endpoints: [] };
     try {
       this.#rejectInflight("session reconnected");
       await this.#request({ type: "reconnect", requestId: 0 });
@@ -1505,6 +1567,7 @@ class WorkerClient implements RclwebClient {
   }
 
   async close(): Promise<void> {
+    this.#dynamicSchemas.reset();
     this.#closing = true;
     this.#options = { ...this.#options, reconnect: false };
     this.#rejectTopicOpens("session closed");
@@ -1579,6 +1642,9 @@ class WorkerClient implements RclwebClient {
 
   #onWorker(msg: WorkerToMain): void {
     switch (msg.type) {
+      case "dynamicSchema":
+        this.#dynamicSchemas.receive(msg.correlation, msg.data, msg.message);
+        break;
       case "ready": {
         const pending = this.#pending.get(1);
         for (const [id, p] of this.#pending) {
@@ -1729,7 +1795,13 @@ class WorkerClient implements RclwebClient {
       case "sampleHostCdr": {
         const handler = this.#handlers.get(msg.channelId);
         if (!handler) break;
-        deliverHostCdrSample(msg, handler);
+        const dynamic = this.#channels.get(msg.channelId)?.dynamic;
+        if (dynamic) {
+          const value = dynamic.decode(new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength));
+          if (value) handler(value, NOOP_LEASE);
+        } else {
+          deliverHostCdrSample(msg, handler);
+        }
         break;
       }
       case "samplePointCloud2": {
@@ -2041,6 +2113,7 @@ class WorkerClient implements RclwebClient {
             this.#pending.delete(msg.requestId);
           }
         } else if (!this.#reconnecting && !this.#closing) {
+          this.#dynamicSchemas.reset();
           this.#rejectTopicOpens("session closed");
           if (this.#options.reconnect && this.#url) void this.#autoReconnect();
         }
@@ -2058,6 +2131,7 @@ class WorkerClient implements RclwebClient {
     typeName: string,
     qos: QosOptions,
     reuseChannelId?: number,
+    dynamic?: { rihs: string; decode: DynamicTopicDecoder },
   ): Promise<Subscription> {
     const channelId = reuseChannelId ?? this.#nextChannel++;
     const requestId = this.#nextRequest++;
@@ -2066,6 +2140,7 @@ class WorkerClient implements RclwebClient {
       topic,
       typeName,
       qos,
+      dynamic,
       channelId,
     });
     return new Promise((resolve, reject) => {
@@ -2084,8 +2159,9 @@ class WorkerClient implements RclwebClient {
         typeName,
         channelId,
         correlation: [...corrTag(0xb0 + (channelId & 0x0f))],
-        rihs: expectedTopicRihs(typeName),
-        bundleSha: expectedTopicBundleSha(typeName),
+        rawDynamic: dynamic !== undefined,
+        rihs: dynamic?.rihs ?? expectedTopicRihs(typeName),
+        bundleSha: dynamic ? undefined : expectedTopicBundleSha(typeName),
         qosReliability: qos.reliability ?? 1,
         qosDepth: qos.depth ?? DEFAULT_QOS_DEPTH,
       } satisfies MainToWorker);

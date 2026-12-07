@@ -46,6 +46,8 @@ pub enum AppCommand {
   },
   /// Send Authenticate after ServerHello.
   Authenticate { correlation: [u8; 16], scheme: String, token: Vec<u8> },
+  /// Request a topic description matching an advertised native Jazzy RIHS.
+  RequestDynamicTopicSchema { correlation: [u8; 16], type_name: String, rihs: String },
   /// Open a TOPIC_SUBSCRIBE channel.
   OpenCheckedTopic {
     correlation: [u8; 16],
@@ -212,6 +214,8 @@ pub enum AppEvent {
   GraphDelta { generation: u64 },
   /// Operation-scoped Error cancelled an in-flight operation.
   OperationCancelled { channel_id: u32, code: u8, message: String },
+  /// Completion of a correlated dynamic schema request; an empty message indicates success.
+  DynamicSchema { correlation: [u8; 16], data: Vec<u8>, message: String },
   /// Session-scope error; connection should close.
   Error { code: u8, message: String },
   /// Engine reached a terminal phase.

@@ -240,6 +240,15 @@ pub struct ChannelSpec {
 pub trait RosBackend: Send + Sync + 'static {
   /// Confirm an explicitly supplied Jazzy topic RIHS against the installed
   /// message type support, before creating any publisher or subscription.
+  /// Describe a custom topic with the installed native Jazzy identity.
+  /// Unsupported backends fail closed rather than returning synthetic metadata.
+  fn describe_topic_rihs(
+    &self,
+    _type_name: &str,
+  ) -> impl Future<Output = Result<(String, Vec<u8>), BackendError>> + Send {
+    async { Err(BackendError::schema_unavailable("native Jazzy topic description unavailable")) }
+  }
+
   fn verify_topic_rihs(
     &self,
     _type_name: &str,

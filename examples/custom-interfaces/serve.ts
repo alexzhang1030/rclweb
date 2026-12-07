@@ -11,6 +11,8 @@ async function bundle(entry: string): Promise<string> {
 const script = await bundle(path.join(root, "browser.ts"));
 const staleEntry = path.join(root, "stale", "browser.ts");
 const staleScript = await Bun.file(staleEntry).exists() ? await bundle(staleEntry) : null;
+const discoveryEntry = path.join(root, "browser-discover.ts");
+const discoveryScript = await Bun.file(discoveryEntry).exists() ? await bundle(discoveryEntry) : null;
 function page(scriptPath: string): Response {
   const html = `<!doctype html><title>External ROS interfaces smoke</title>
 <script type="importmap">{"imports":{"rcl-web":"/package/dist/index.js"}}</script>
@@ -24,6 +26,10 @@ Bun.serve({
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname === "/") return page("/app.js");
+    if (discoveryScript !== null && url.pathname === "/discover/") return page("/discover/app.js");
+    if (discoveryScript !== null && url.pathname === "/discover/app.js") {
+      return new Response(discoveryScript, { headers: { "Content-Type": "text/javascript" } });
+    }
     if (staleScript !== null && url.pathname === "/stale/") return page("/stale/app.js");
     if (staleScript !== null && url.pathname === "/stale/app.js") {
       return new Response(staleScript, { headers: { "Content-Type": "text/javascript" } });

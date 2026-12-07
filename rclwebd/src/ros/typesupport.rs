@@ -203,21 +203,20 @@ pub(super) fn topic_rihs(type_name: &str) -> Option<String> {
   if type_name.as_bytes().contains(&0) {
     return None;
   }
-  let support = message_type_support(type_name)?;
-  // SAFETY: support points to a nonnull, ABI-matched static handle; the
-  // cached dynamic library outlives the handle and its ROS hash callback.
-  let hash = unsafe { ((*support.handle).get_type_hash_func?)(support.handle).as_ref()? };
-  if hash.version != 1 || hash.value.iter().all(|&byte| byte == 0) {
-    return None;
-  }
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  let mut rihs = String::with_capacity(71);
-  rihs.push_str("RIHS01_");
-  for byte in hash.value {
-    rihs.push(char::from(HEX[usize::from(byte >> 4)]));
-    rihs.push(char::from(HEX[usize::from(byte & 0xf)]));
-  }
-  Some(rihs)
+  jazzy_description::rihs_for_support(message_type_support(type_name)?)
+}
+
+#[cfg(not(rclwebd_humble_bindings))]
+mod jazzy_description;
+
+#[cfg(not(rclwebd_humble_bindings))]
+pub(super) fn topic_description_rihs(type_name: &str) -> Option<(String, Vec<u8>)> {
+  jazzy_description::topic_description_rihs(type_name)
+}
+
+#[cfg(rclwebd_humble_bindings)]
+pub(super) fn topic_description_rihs(_type_name: &str) -> Option<(String, Vec<u8>)> {
+  None
 }
 
 /// Humble's native typesupport ABI does not expose a REP-2011 hash callback.

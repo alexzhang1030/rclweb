@@ -9,6 +9,8 @@
  *   node.createPublisher(std_msgs.msg.String, "chatter", 10)
  */
 
+import type { DiscoveredTopic, DynamicTopicHandler } from "./dynamic-topic-session.ts";
+export type { DiscoveredTopic, DynamicTopicHandler } from "./dynamic-topic-session.ts";
 import type {
   ActionClient as SessionActionClient,
   ActionServer as SessionActionServer,
@@ -367,6 +369,11 @@ export class Node {
    */
   onGraphChange(callback: () => void): void {
     this.#graphChanges.push(callback);
+  }
+
+  /** Subscribe to a gateway-allowlisted, RIHS-verified discovered topic. Read-only. */
+  subscribeDiscovered(topicName: string, handler: DynamicTopicHandler, qos: QoSInput = 10): Promise<DiscoveredTopic> {
+    return this.#client.subscribeDiscovered(resolveName(this.namespace, topicName), handler, qosToOptions(qos));
   }
 
   createPublisher(
