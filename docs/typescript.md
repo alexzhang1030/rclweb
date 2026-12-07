@@ -365,8 +365,9 @@ the exact interface definitions used by the browser on the native ROS host.
 The existing row-specific placeholders for non-corpus identities are not a
 proof of schema equality; there is no schema negotiation or installation of
 native ROS interfaces by the browser. Do not enable a catalog from a different
-version of the package. The external-browser acceptance lane checks real
-Jazzy/Fast DDS; other ROS rows are not qualified by that test.
+version of the package. The external-browser acceptance matrix covers
+Jazzy/Fast DDS (J-FT) and Humble/Fast DDS (H-FT) with a host-local native peer.
+It does not qualify other rows or cross-host DDS routes.
 
 The packed npm artifact is exercised by the
 [custom interface browser smoke](../examples/custom-interfaces/README.md).

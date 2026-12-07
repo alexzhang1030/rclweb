@@ -41,6 +41,32 @@ for (const [route, method] of [["/drain", "POST"], ["/metrics", "GET"]]) {
   if (response.status !== 404) throw new Error("operation route unexpectedly exposed: " + route);
 }
 
+if (customInterfaces) {
+  const row = process.env.RCLWEBD_SUPPORT_ROW ?? "J-FT";
+  const dossier = new URL(url);
+  dossier.port = "8794";
+  dossier.pathname = "/configz";
+  const config = await waitFor(async () => {
+    try {
+      const response = await fetch(dossier, { signal: AbortSignal.timeout(500) });
+      if (!response.ok) return undefined;
+      return await response.json() as {
+        support_row_id: string;
+        ros_distro: string;
+        rmw_identifier: string;
+      };
+    } catch {
+      return undefined;
+    }
+  }, "native gateway did not report its support row");
+  const distro = row === "J-FT" ? "jazzy" : row === "H-FT" ? "humble" : undefined;
+  if (!distro || config.support_row_id !== row || config.ros_distro !== distro
+    || config.rmw_identifier !== "rmw_fastrtps_cpp") {
+    throw new Error(`expected ${row}/Fast DDS, got ${JSON.stringify(config)}`);
+  }
+  console.log(`custom-interfaces: native gateway row ${row} (${distro}, ${config.rmw_identifier})`);
+}
+
 const profile = await mkdtemp(path.join(tmpdir(), "rclweb-status-chrome-"));
 const flags = [
   "--headless", "--disable-dev-shm-usage", "--no-first-run", "--no-default-browser-check",

@@ -162,17 +162,44 @@ jobs:
           unzip -q "$chrome_dir/chrome.zip" -d "$chrome_dir"
           export CHROMIUM_BIN="$chrome_dir/chrome-headless-shell-linux64/chrome-headless-shell"
           "$CHROMIUM_BIN" --version
-          echo "CHROMIUM_BIN=$CHROMIUM_BIN" >> "$GITHUB_ENV"
           trap 'docker compose -f docker/compose.r1-e2e.yml logs status-monitor || true; docker compose -f docker/compose.r1-e2e.yml down' EXIT
           docker compose -f docker/compose.r1-e2e.yml up --build --detach status-monitor
           RCLWEB_CHROME_NO_SANDBOX=1 bun examples/status-monitor/smoke.ts
 
-
+  custom-interfaces-browser:
+    name: custom-interfaces-browser (${{ matrix.row }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    needs: foundation
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - row: J-FT
+            image: docker.io/library/ros:jazzy-ros-base-noble@sha256:da725acf8b0f9f30c683e33ffbdcd6482d077af96d6fdc7688c5f4f280b7d923
+          - row: H-FT
+            image: docker.io/library/ros:humble-ros-base-jammy@sha256:7bea3d9aa2483d3ca34c8e30d921b79273b0913bd7dc64bebf51d082b5d107e4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: .bun-version
       - name: Use generated custom ROS interfaces from the npm package in Chromium
-        shell: bash
+        env:
+          ROS_IMAGE: ${{ matrix.image }}
+          RCLWEBD_SUPPORT_ROW: ${{ matrix.row }}
         run: |
           set -euo pipefail
-          trap 'docker compose -f docker/compose.r1-e2e.yml logs custom-interfaces || true; docker compose -f docker/compose.r1-e2e.yml down' EXIT
+          chrome_dir="$(mktemp -d)"
+          curl --fail --silent --show-error --retry 2 --max-time 120 \
+            https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.107/linux64/chrome-headless-shell-linux64.zip \
+            -o "$chrome_dir/chrome.zip"
+          unzip -q "$chrome_dir/chrome.zip" -d "$chrome_dir"
+          export CHROMIUM_BIN="$chrome_dir/chrome-headless-shell-linux64/chrome-headless-shell"
+          "$CHROMIUM_BIN" --version
+          trap 'docker compose -f docker/compose.r1-e2e.yml logs custom-interfaces || true; docker compose -f docker/compose.r1-e2e.yml down; rm -rf "$chrome_dir"' EXIT
           docker compose -f docker/compose.r1-e2e.yml up --build --detach custom-interfaces
           RCLWEB_CHROME_NO_SANDBOX=1 bun examples/status-monitor/smoke.ts http://127.0.0.1:4174/ --custom-interfaces
 

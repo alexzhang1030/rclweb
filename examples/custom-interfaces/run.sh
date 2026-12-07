@@ -7,9 +7,28 @@ overlay="${RCLWEB_CUSTOM_OVERLAY:?point at the built external ROS interface pref
 source "$overlay/share/rclweb_external_fixture/local_setup.bash"
 export AMENT_PREFIX_PATH="$overlay:${AMENT_PREFIX_PATH:-}" LD_LIBRARY_PATH="$overlay/lib:${LD_LIBRARY_PATH:-}"
 set -u
-unset ROS_LOCALHOST_ONLY
-export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST ROS_DOMAIN_ID=0
-export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+case "${ROS_DISTRO:?source a supported ROS installation}" in
+  jazzy)
+    unset ROS_LOCALHOST_ONLY
+    export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+    expected_row=J-FT
+    ;;
+  humble)
+    # Humble's ROS_LOCALHOST_ONLY rewrites Fast DDS transports to UDP
+    # loopback. Use an explicit SHM-only profile instead: both native
+    # processes are in the same container, and no DDS network is needed.
+    unset ROS_AUTOMATIC_DISCOVERY_RANGE ROS_LOCALHOST_ONLY
+    export FASTRTPS_DEFAULT_PROFILES_FILE="$root/examples/custom-interfaces/fastdds-shm.xml"
+    export FASTDDS_DEFAULT_PROFILES_FILE="$FASTRTPS_DEFAULT_PROFILES_FILE"
+    expected_row=H-FT
+    ;;
+  *) echo "custom interface smoke supports Jazzy or Humble, not $ROS_DISTRO" >&2; exit 2 ;;
+esac
+if [[ "${RCLWEBD_SUPPORT_ROW:-$expected_row}" != "$expected_row" ]]; then
+  echo "custom interface smoke: expected $expected_row for $ROS_DISTRO" >&2
+  exit 2
+fi
+export ROS_DOMAIN_ID=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp RCLWEBD_SUPPORT_ROW="$expected_row"
 app="$(mktemp -d)"
 pids=()
 cleanup() {
