@@ -7,12 +7,8 @@
  * views of that buffer, not a wasm memcpy.
  */
 
-import {
-  GENERATED_LAYOUTS,
-  GENERATED_TYPE_NAMES,
-  createGenerated,
-  type GeneratedLayoutField,
-} from "./interfaces.generated.ts";
+import { GENERATED_TYPE_NAMES, type GeneratedLayoutField } from "./interfaces.generated.ts";
+import { createGeneratedValue, generatedLayout, hasCustomCodec } from "./generated-codecs.ts";
 import {
   Collections,
   EchoNested_Request,
@@ -35,7 +31,8 @@ export function isGeneratedCdrMsg(
 ): value is GeneratedCdrMsg {
   if (value == null || typeof value !== "object") return false;
   const typeName = (value.constructor as { typeName?: string }).typeName;
-  return typeof typeName === "string" && GENERATED_TYPE_NAMES.has(typeName);
+  return typeof typeName === "string"
+    && (GENERATED_TYPE_NAMES.has(typeName) || hasCustomCodec(typeName));
 }
 
 const td = new TextDecoder();
@@ -194,6 +191,10 @@ export class CdrLeReader {
     return out;
   }
 
+  remaining(): number {
+    return this.buf.length - this.o;
+  }
+
   byteSeq(): Uint8Array {
     const n = this.u32();
     this.need(n);
@@ -305,6 +306,12 @@ export function decodeGeneratedCdr(
       msg.progress = r.f32();
       msg.sample = readNestedSample(r);
       return msg;
+    }
+    if (hasCustomCodec(typeName)) {
+      if (cdr[0] !== 0 || cdr.byteLength > CUSTOM_CDR_MAX_BYTES) return null;
+      const value = readCatalogCdr(typeName, r, { remaining: CUSTOM_CDR_MAX_ITEMS });
+      // Native serializers may leave up to three tail alignment bytes.
+      return r.remaining() >= 0 && r.remaining() <= 3 ? value : null;
     }
     return readCatalogCdr(typeName, r);
   } catch {
@@ -456,6 +463,8 @@ export class CdrLeWriter {
     this.#o += bytes.length;
   }
 
+  get length(): number { return this.#o; }
+
   finish(): Uint8Array {
     return Uint8Array.from(this.#buf);
   }
@@ -553,29 +562,68 @@ function readPrim(r: CdrLeReader, prim: string): unknown {
   }
 }
 
-function writeLayoutField(w: CdrLeWriter, field: GeneratedLayoutField, value: unknown): void {
+const CUSTOM_CDR_MAX_BYTES = 1024 * 1024;
+const CUSTOM_CDR_MAX_ITEMS = 16384;
+type CodecBudget = { remaining: number };
+
+function charge(budget: CodecBudget | undefined, count: number): void {
+  if (budget && (budget.remaining -= count) < 0) {
+    throw new Error("generated CDR exceeds item budget");
+  }
+}
+
+function requirePrimitive(prim: string, item: unknown, name: string): void {
+  const bad = () => new Error(`invalid ${prim} field ${name}`);
+  if (prim === "bool") {
+    if (typeof item !== "boolean") throw bad();
+    return;
+  }
+  if (prim === "int64" || prim === "uint64") {
+    if (typeof item !== "bigint") throw bad();
+    const signed = prim === "int64";
+    if (item < (signed ? -(1n << 63n) : 0n) || item >= (1n << (signed ? 63n : 64n))) throw bad();
+    return;
+  }
+  if (typeof item !== "number") throw bad();
+  if (prim === "float32" || prim === "float64") return;
+  const bits = prim === "byte" || prim === "char" ? 8 : Number(prim.replace(/^u?int/, ""));
+  const signed = prim.startsWith("int");
+  if (!Number.isInteger(item) || item < (signed ? -(2 ** (bits - 1)) : 0)
+      || item >= (2 ** (signed ? bits - 1 : bits))) throw bad();
+}
+
+function writeLayoutField(
+  w: CdrLeWriter, field: GeneratedLayoutField, value: unknown, budget?: CodecBudget,
+): void {
   const writeOne = (item: unknown) => {
     if (field.kind === "prim") {
+      if (budget) requirePrimitive(field.prim, item, field.name);
       writePrim(w, field.prim, item);
-      return;
-    }
-    if (field.kind === "str") {
+    } else if (field.kind === "str") {
+      if (budget && (typeof item !== "string" || item.length > CUSTOM_CDR_MAX_BYTES || item.includes("\0"))) {
+        throw new Error(`invalid generated string field ${field.name}`);
+      }
       const text = typeof item === "string" ? item : String(item ?? "");
       if (field.wide) w.wstring(text, field.bound);
       else w.str(text, field.bound);
-      return;
+    } else {
+      writeCatalogObject(w, field.typeName, item, budget);
     }
-    writeCatalogObject(w, field.typeName, item);
+    if (budget && w.length > CUSTOM_CDR_MAX_BYTES) throw new Error("generated CDR exceeds byte budget");
   };
 
   if (field.array.kind === "none") {
+    charge(budget, 1);
     writeOne(value);
     return;
   }
   if (field.kind === "prim" && isBytePrim(field.prim)) {
+    if (budget && !(value instanceof Uint8Array)) throw new Error(`expected Uint8Array for ${field.name}`);
     const bytes = value instanceof Uint8Array ? value : new Uint8Array();
+    charge(budget, bytes.length);
     if (field.array.kind === "fixed") {
       if (bytes.length !== field.array.size) {
+        if (budget) throw new Error(`${field.name} requires ${field.array.size} bytes`);
         const padded = new Uint8Array(field.array.size);
         padded.set(bytes.subarray(0, field.array.size));
         for (let i = 0; i < padded.length; i++) w.u8(padded[i]!);
@@ -590,8 +638,13 @@ function writeLayoutField(w: CdrLeWriter, field: GeneratedLayoutField, value: un
     w.byteSeq(bytes);
     return;
   }
+  if (budget && !Array.isArray(value)) throw new Error(`expected array for ${field.name}`);
   const items = Array.isArray(value) ? value : [];
+  charge(budget, items.length);
   if (field.array.kind === "fixed") {
+    if (budget && items.length !== field.array.size) {
+      throw new Error(`${field.name} requires ${field.array.size} items`);
+    }
     for (let i = 0; i < field.array.size; i++) writeOne(items[i]);
     return;
   }
@@ -602,34 +655,33 @@ function writeLayoutField(w: CdrLeWriter, field: GeneratedLayoutField, value: un
   for (const item of items) writeOne(item);
 }
 
-function readLayoutField(r: CdrLeReader, field: GeneratedLayoutField): unknown {
+function readLayoutField(r: CdrLeReader, field: GeneratedLayoutField, budget?: CodecBudget): unknown {
   const readOne = (): unknown => {
     if (field.kind === "prim") return readPrim(r, field.prim);
-    if (field.kind === "str") {
-      return field.wide ? r.wstring(field.bound) : r.str(field.bound);
-    }
-    return readCatalogCdr(field.typeName, r);
+    if (field.kind === "str") return field.wide ? r.wstring(field.bound) : r.str(field.bound);
+    return readCatalogCdr(field.typeName, r, budget);
   };
 
-  if (field.array.kind === "none") return readOne();
+  if (field.array.kind === "none") {
+    charge(budget, 1);
+    return readOne();
+  }
   if (field.kind === "prim" && isBytePrim(field.prim)) {
     if (field.array.kind === "fixed") {
+      charge(budget, field.array.size);
       const out = new Uint8Array(field.array.size);
       for (let i = 0; i < field.array.size; i++) out[i] = r.u8();
       return out;
     }
     const bytes = r.byteSeq();
+    charge(budget, bytes.length);
     if (field.array.kind === "bounded" && bytes.length > field.array.size) {
       throw new Error(`${field.name} exceeds bound ${field.array.size}`);
     }
     return bytes;
   }
-  if (field.array.kind === "fixed") {
-    const out: unknown[] = [];
-    for (let i = 0; i < field.array.size; i++) out.push(readOne());
-    return out;
-  }
-  const n = r.u32();
+  const n = field.array.kind === "fixed" ? field.array.size : r.u32();
+  charge(budget, n);
   if (field.array.kind === "bounded" && n > field.array.size) {
     throw new Error(`${field.name} exceeds bound ${field.array.size}`);
   }
@@ -638,28 +690,33 @@ function readLayoutField(r: CdrLeReader, field: GeneratedLayoutField): unknown {
   return out;
 }
 
-function writeCatalogObject(w: CdrLeWriter, typeName: string, value: unknown): void {
-  const layout = GENERATED_LAYOUTS[typeName];
+function writeCatalogObject(w: CdrLeWriter, typeName: string, value: unknown, budget?: CodecBudget): void {
+  const layout = generatedLayout(typeName);
   if (!layout) throw new Error(`unknown generated type ${typeName}`);
-  const rec = asRecord(value);
-  for (const field of layout) {
-    writeLayoutField(w, field, rec[field.name]);
+  if (budget && (value == null || typeof value !== "object" ||
+      (value.constructor as { typeName?: string }).typeName !== typeName)) {
+    throw new Error(`expected generated interface instance ${typeName}`);
   }
+  const rec = asRecord(value);
+  for (const field of layout) writeLayoutField(w, field, rec[field.name], budget);
 }
 
-function readCatalogCdr(typeName: string, r: CdrLeReader): object | null {
-  const layout = GENERATED_LAYOUTS[typeName];
-  const created = createGenerated(typeName);
-  if (!layout || !created) return null;
-  const rec = created as Record<string, unknown>;
-  for (const field of layout) {
-    rec[field.name] = readLayoutField(r, field);
+function readCatalogCdr(typeName: string, r: CdrLeReader, budget?: CodecBudget): object | null {
+  const layout = generatedLayout(typeName);
+  const created = createGeneratedValue(typeName);
+  if (!layout || !created) {
+    if (budget) throw new Error(`missing generated codec for ${typeName}`);
+    return null;
   }
+  const rec = created as Record<string, unknown>;
+  for (const field of layout) rec[field.name] = readLayoutField(r, field, budget);
   return created;
 }
 
 export function encodeCatalogCdr(typeName: string, message: unknown): Uint8Array {
   const w = new CdrLeWriter();
-  writeCatalogObject(w, typeName, message);
+  const budget = hasCustomCodec(typeName) ? { remaining: CUSTOM_CDR_MAX_ITEMS } : undefined;
+  writeCatalogObject(w, typeName, message, budget);
+  if (budget && w.length > CUSTOM_CDR_MAX_BYTES) throw new Error("generated CDR exceeds byte budget");
   return w.finish();
 }

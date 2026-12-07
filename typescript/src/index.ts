@@ -31,6 +31,7 @@ export {
   type NamesAndTypes,
 } from "./node.ts";
 export { QoS, KeepLast, type QoSInput } from "./qos.ts";
+export { registerGeneratedInterfaces } from "./generated-codecs.ts";
 export {
   action_msgs,
   builtin_interfaces,

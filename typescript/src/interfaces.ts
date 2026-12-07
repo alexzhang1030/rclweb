@@ -11,8 +11,9 @@
 
 import {
   GENERATED_MSG_TYPE_NAMES,
-  GENERATED_OP_TYPES,
 } from "./interfaces.generated.ts";
+
+import { hasCustomTopic, sectionsFor } from "./generated-codecs.ts";
 
 export * from "./interfaces.generated.ts";
 
@@ -39,7 +40,8 @@ const DEDICATED_TOPIC_TYPES = new Set([
 ]);
 
 export function isGeneratedMsgType(typeName: string): boolean {
-  return GENERATED_MSG_TYPE_NAMES.has(typeName) && !DEDICATED_TOPIC_TYPES.has(typeName);
+  return (GENERATED_MSG_TYPE_NAMES.has(typeName) || hasCustomTopic(typeName))
+    && !DEDICATED_TOPIC_TYPES.has(typeName);
 }
 
 export type GeneratedOpKind = "Request" | "Response" | "Goal" | "Result" | "Feedback";
@@ -49,7 +51,7 @@ export function generatedOpTypeName(
   channelType: string,
   op: GeneratedOpKind,
 ): string | undefined {
-  const ops = GENERATED_OP_TYPES[channelType];
+  const ops = sectionsFor(channelType);
   if (!ops) return undefined;
   return ops[op];
 }

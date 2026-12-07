@@ -13,6 +13,11 @@ if [[ "${1:-}" == status-monitor ]]; then
   exec bash examples/status-monitor/run.sh --prebuilt
 fi
 
+if [[ "${1:-}" == custom-interfaces ]]; then
+  export RCLWEB_CUSTOM_OVERLAY=/opt/rclweb-custom-interfaces RCLWEB_CUSTOM_BIND=0.0.0.0
+  exec bash examples/custom-interfaces/run.sh
+fi
+
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}"
 export RCLWEBD_BIND="${RCLWEBD_BIND:-127.0.0.1:8794}"
 export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}"

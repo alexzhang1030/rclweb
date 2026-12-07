@@ -205,7 +205,8 @@ export const USER_HELP = `Generate rcl-web TypeScript from a ROS 2 interface pac
 
 Then import the classes the same way you import std_msgs:
 
-  import { my_interfaces } from "./generated/my_interfaces.ts";
+  import { enableGeneratedCodecs, my_interfaces } from "./generated/my_interfaces.ts";
+  enableGeneratedCodecs();
   const msg = new my_interfaces.msg.Status();
 
 Options:
@@ -214,9 +215,9 @@ Options:
   --out FILE      .ts (runtime classes) or .d.ts (types only)
   --out DIR       one file per package
 
-OMG .idl is not accepted. Topic encode/decode covers the ROS 2 core
-interface packages shipped in rcl-web plus the conformance corpus.
-Other workspace types still send Uint8Array CDR.
+OMG .idl is not accepted. Use the same ROS package to generate the
+TypeScript module and to build the interfaces installed in the gateway.
+The transport does not negotiate custom schema equality.
 `;
 
 function fail(reason: string): BuildErr {
@@ -1140,6 +1141,17 @@ export function emitTs(packages: IrPackage[], banner = REPO_BANNER): string {
   }
   parts.push(emitNamespacesTs(packages), "");
   parts.push(emitCatalogTs(packages), "");
+  if (banner === USER_BANNER) {
+    parts.splice(1, 0, 'import { registerGeneratedInterfaces } from "rcl-web";');
+    parts.push(
+      "const catalog = { layouts: GENERATED_LAYOUTS, topics: GENERATED_MSG_TYPE_NAMES,",
+      "  operations: Object.fromEntries(Object.entries(GENERATED_OP_TYPES).filter(([name]) => name.includes(\"/srv/\"))), create: createGenerated };",
+      "export function enableGeneratedCodecs(): void {",
+      "  registerGeneratedInterfaces(catalog);",
+      "}",
+      "",
+    );
+  }
   return `${parts.join("\n").trimEnd()}\n`;
 }
 

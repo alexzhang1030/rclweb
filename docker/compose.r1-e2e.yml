@@ -22,3 +22,15 @@ services:
       RCLWEB_STATUS_BIND: "0.0.0.0:4173"
     ports:
       - "127.0.0.1:4173:4173"
+
+  custom-interfaces:
+    profiles: ["custom-interfaces"]
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.r1-e2e
+      args:
+        BUILD_CUSTOM_INTERFACES: "1"
+    command: ["custom-interfaces"]
+    ports:
+      - "127.0.0.1:4174:4174"
+      - "127.0.0.1:8794:8794"

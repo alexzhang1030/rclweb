@@ -1,0 +1,5 @@
+Envelope input
+int32 factor
+---
+Envelope output
+bool accepted
