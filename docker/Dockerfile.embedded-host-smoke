@@ -1,4 +1,4 @@
-# Build the public native consumer against the exact ROS row's FFI.
+# Build the public native consumer from package artifacts against this ROS row.
 ARG ROS_IMAGE
 FROM ${ROS_IMAGE}
 
@@ -18,8 +18,7 @@ ENV PATH="/root/.cargo/bin:${PATH}"
 WORKDIR /workspace
 COPY . /workspace
 ARG EXPECTED_ROW
-ENV EXPECTED_ROW=${EXPECTED_ROW} RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
-    ROS_LOCALHOST_ONLY=1 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+ENV EXPECTED_ROW=${EXPECTED_ROW} RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 
 # Jazzy has committed bindings; Humble must not link those against its ABI.
 RUN set -eu; \
@@ -31,13 +30,10 @@ RUN set -eu; \
       channel="$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' rust-toolchain.toml)"; \
       export RUSTUP_TOOLCHAIN="$channel"; \
       rustup component add rustfmt; \
-      cargo install --locked --version 0.72.1 bindgen-cli; \
-      bash scripts/generate-rcl-bindings.sh ;; \
+      cargo install --locked --version 0.72.1 bindgen-cli ;; \
     *) echo "unexpected ROS image and support row: $ROS_DISTRO / $EXPECTED_ROW" >&2; exit 1 ;; \
   esac; \
   bash scripts/build-external-axum-host.sh /usr/local/bin/rclweb-host-smoke
 
-# Do not let Docker or Cargo add the native loader path for the consumer.
-# The sourced setup alone supplies it, and support_row_from_env derives the row.
 WORKDIR /
-CMD ["bash", "-c", "source /opt/ros/${ROS_DISTRO}/setup.bash && exec env -u RCLWEBD_SUPPORT_ROW timeout 45 /usr/local/bin/rclweb-host-smoke \"$EXPECTED_ROW\""]
+CMD ["bash", "/workspace/scripts/run-packaged-ros-smoke.sh", "/usr/local/bin/rclweb-host-smoke"]
