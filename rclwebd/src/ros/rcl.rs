@@ -156,6 +156,29 @@ pub struct Attachment {
   node: Box<b::rcl_node_t>,
 }
 
+// Native graph and entity counts use the stable ROS C APIs, isolated here
+// rather than expanding the general-purpose generated binding surface.
+unsafe extern "C" {
+  fn rcl_count_publishers(
+    node: *const b::rcl_node_t,
+    topic: *const std::ffi::c_char,
+    count: *mut usize,
+  ) -> b::rcl_ret_t;
+  fn rcl_count_subscribers(
+    node: *const b::rcl_node_t,
+    topic: *const std::ffi::c_char,
+    count: *mut usize,
+  ) -> b::rcl_ret_t;
+  fn rcl_publisher_get_subscription_count(
+    publisher: *const b::rcl_publisher_t,
+    count: *mut usize,
+  ) -> b::rcl_ret_t;
+  fn rcl_subscription_get_publisher_count(
+    subscription: *const b::rcl_subscription_t,
+    count: *mut usize,
+  ) -> b::rcl_ret_t;
+}
+
 impl Attachment {
   /// `rcl_init` + `rcl_node_init` on `domain_id`.
   pub fn init(domain_id: usize, node_name: &str) -> Result<Self, RclError> {
@@ -202,6 +225,24 @@ impl Attachment {
 
   pub fn context_ptr(&mut self) -> *mut b::rcl_context_t {
     self.context.as_mut()
+  }
+
+  pub fn topic_peer_counts(&self, topic: &str) -> Result<(usize, usize), RclError> {
+    let topic = CString::new(topic)
+      .map_err(|_| RclError { ret: -1, message: "topic name contains NUL".to_owned() })?;
+    let (mut publishers, mut subscribers) = (0, 0);
+    // SAFETY: valid node on its owning thread, named topic and writable counters.
+    unsafe {
+      check(
+        rcl_count_publishers(self.node.as_ref(), topic.as_ptr(), &mut publishers),
+        "rcl_count_publishers",
+      )?;
+      check(
+        rcl_count_subscribers(self.node.as_ref(), topic.as_ptr(), &mut subscribers),
+        "rcl_count_subscribers",
+      )?;
+    }
+    Ok((publishers, subscribers))
   }
 
   /// Graph query: all visible topic names with their types.
@@ -279,6 +320,18 @@ pub struct SerializedPublisher {
 }
 
 impl SerializedPublisher {
+  pub fn matched_subscriptions(&self) -> Result<usize, RclError> {
+    let mut count = 0;
+    // SAFETY: native entity is initialized and accessed on its owning thread.
+    unsafe {
+      check(
+        rcl_publisher_get_subscription_count(self.publisher.as_ref(), &mut count),
+        "rcl_publisher_get_subscription_count",
+      )?
+    };
+    Ok(count)
+  }
+
   pub fn create(
     attachment: &mut Attachment,
     topic: &str,
@@ -339,6 +392,18 @@ pub struct SerializedSubscription {
 }
 
 impl SerializedSubscription {
+  pub fn matched_publishers(&self) -> Result<usize, RclError> {
+    let mut count = 0;
+    // SAFETY: native entity is initialized and accessed on its owning thread.
+    unsafe {
+      check(
+        rcl_subscription_get_publisher_count(self.subscription.as_ref(), &mut count),
+        "rcl_subscription_get_publisher_count",
+      )?
+    };
+    Ok(count)
+  }
+
   pub fn create(
     attachment: &mut Attachment,
     topic: &str,
@@ -1078,10 +1143,14 @@ impl ActionServer {
 /// after a reserved R2WP header prefix; allocator callbacks resize this Vec.
 struct PrefixedStorage {
   vec: Vec<u8>,
+  payload_limit: usize,
 }
 
 impl PrefixedStorage {
   fn ensure_payload_capacity(&mut self, payload_cap: usize) -> bool {
+    if payload_cap > self.payload_limit {
+      return false;
+    }
     let Some(need) = SAMPLE_HEADER_PREFIX.checked_add(payload_cap) else {
       return false;
     };
@@ -1179,7 +1248,11 @@ pub struct TakeBuffer {
 
 impl TakeBuffer {
   pub fn new() -> Result<Self, RclError> {
-    let mut inner = Box::new(PrefixedStorage { vec: Vec::new() });
+    Self::bounded(usize::MAX)
+  }
+
+  pub fn bounded(payload_limit: usize) -> Result<Self, RclError> {
+    let mut inner = Box::new(PrefixedStorage { vec: Vec::new(), payload_limit });
     let state = std::ptr::from_mut::<PrefixedStorage>(inner.as_mut()).cast();
     let mut array = unsafe { b::rcutils_get_zero_initialized_uint8_array() };
     array.allocator = b::rcutils_allocator_t {
