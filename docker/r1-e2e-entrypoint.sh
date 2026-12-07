@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Start a ROS talker, rclwebd, and the SDK e2e harness inside one Jazzy container.
+# Start a ROS talker, rclwebd, and the SDK e2e harness inside one ROS container.
 set -eo pipefail
 
 cd /workspace
 # ROS setup scripts reference optional unset vars; nounset must be off while sourcing.
 # shellcheck disable=SC1091
 set +u
-source /opt/ros/jazzy/setup.bash
+source "/opt/ros/${ROS_DISTRO:-jazzy}/setup.bash"
 set -u
 
 if [[ "${1:-}" == status-monitor ]]; then

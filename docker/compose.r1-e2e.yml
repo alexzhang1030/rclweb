@@ -30,7 +30,10 @@ services:
       dockerfile: docker/Dockerfile.r1-e2e
       args:
         BUILD_CUSTOM_INTERFACES: "1"
+        ROS_IMAGE: ${ROS_IMAGE:-docker.io/library/ros:jazzy-ros-base-noble@sha256:da725acf8b0f9f30c683e33ffbdcd6482d077af96d6fdc7688c5f4f280b7d923}
     command: ["custom-interfaces"]
+    environment:
+      RCLWEBD_SUPPORT_ROW: ${RCLWEBD_SUPPORT_ROW:-J-FT}
     ports:
       - "127.0.0.1:4174:4174"
       - "127.0.0.1:8794:8794"
