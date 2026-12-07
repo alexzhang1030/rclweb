@@ -8,6 +8,7 @@
  * channels. SessionResume stays parked in the v0.1 subset.
  */
 
+import { expectedTopicRihs } from "./generated-codecs.ts";
 import { IoHost } from "./host.ts";
 import {
   isHostLeaseId,
@@ -137,6 +138,7 @@ function dispatchPublish(
 }
 
 type Pending = {
+  topicOpen?: boolean;
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
 };
@@ -595,6 +597,7 @@ class InlineClient implements RclwebClient {
       },
       onClosed() {
         if (client.#reconnecting) return;
+        client.#rejectInflight("session closed");
         if (client.#options.reconnect && client.#url) {
           void client.#autoReconnect();
         }
@@ -628,7 +631,7 @@ class InlineClient implements RclwebClient {
         client.#rejectInflight(message);
         onTransportError(message);
       },
-      onClosed() {},
+      onClosed() { client.#rejectInflight("session closed"); },
     });
     client = new InlineClient(host, {}, null);
     return client;
@@ -721,6 +724,7 @@ class InlineClient implements RclwebClient {
 
   async close(): Promise<void> {
     this.#options = { ...this.#options, reconnect: false };
+    this.#rejectInflight("session closed");
     this.#host.dispose();
   }
 
@@ -1200,6 +1204,7 @@ class InlineClient implements RclwebClient {
         channelId,
         topic,
         typeName,
+        rihs: expectedTopicRihs(typeName),
         qosReliability: qos.reliability ?? 1,
         qosDepth: depth,
       });
@@ -1228,6 +1233,7 @@ class InlineClient implements RclwebClient {
         channelId,
         topic,
         typeName,
+        rihs: expectedTopicRihs(typeName),
         qosReliability: qos.reliability ?? 1,
         qosDepth: depth,
       });
@@ -1388,6 +1394,7 @@ function copyChannelOpPayload(
 
 class WorkerClient implements RclwebClient {
   #worker: Worker;
+  #closing = false;
   #url: string;
   #options: ConnectOptions;
   #pending = new Map<number, Pending>();
@@ -1496,7 +1503,9 @@ class WorkerClient implements RclwebClient {
   }
 
   async close(): Promise<void> {
+    this.#closing = true;
     this.#options = { ...this.#options, reconnect: false };
+    this.#rejectTopicOpens("session closed");
     await this.#request({ type: "close", requestId: 0 });
     this.#worker.terminate();
   }
@@ -1522,6 +1531,15 @@ class WorkerClient implements RclwebClient {
     }
     this.#pending.clear();
     this.#inflightByChannel.clear();
+  }
+
+  #rejectTopicOpens(message: string): void {
+    const error = new Error(message);
+    for (const [id, pending] of this.#pending) {
+      if (!pending.topicOpen) continue;
+      this.#pending.delete(id);
+      pending.reject(error);
+    }
   }
 
   async #reopenChannels(): Promise<void> {
@@ -1996,6 +2014,8 @@ class WorkerClient implements RclwebClient {
             p.reject(new Error(msg.message));
             this.#pending.delete(msg.requestId);
           }
+        } else if (!this.#reconnecting && !this.#closing) {
+          this.#rejectTopicOpens(msg.message);
         }
         break;
       }
@@ -2018,12 +2038,9 @@ class WorkerClient implements RclwebClient {
             p.resolve(undefined);
             this.#pending.delete(msg.requestId);
           }
-        } else if (
-          !this.#reconnecting &&
-          this.#options.reconnect &&
-          this.#url
-        ) {
-          void this.#autoReconnect();
+        } else if (!this.#reconnecting && !this.#closing) {
+          this.#rejectTopicOpens("session closed");
+          if (this.#options.reconnect && this.#url) void this.#autoReconnect();
         }
         break;
       }
@@ -2051,6 +2068,7 @@ class WorkerClient implements RclwebClient {
     });
     return new Promise((resolve, reject) => {
       this.#pending.set(requestId, {
+        topicOpen: true,
         resolve: (value) => resolve(value as Subscription),
         reject: (err) => {
           this.#channels.delete(channelId);
@@ -2064,6 +2082,7 @@ class WorkerClient implements RclwebClient {
         typeName,
         channelId,
         correlation: [...corrTag(0xb0 + (channelId & 0x0f))],
+        rihs: expectedTopicRihs(typeName),
         qosReliability: qos.reliability ?? 1,
         qosDepth: qos.depth ?? DEFAULT_QOS_DEPTH,
       } satisfies MainToWorker);
@@ -2087,6 +2106,7 @@ class WorkerClient implements RclwebClient {
     });
     return new Promise((resolve, reject) => {
       this.#pending.set(requestId, {
+        topicOpen: true,
         resolve: (value) => resolve(value as Publisher),
         reject: (err) => {
           this.#channels.delete(channelId);
@@ -2100,6 +2120,7 @@ class WorkerClient implements RclwebClient {
         typeName,
         channelId,
         correlation: [...corrTag(0xd0 + (channelId & 0x0f))],
+        rihs: expectedTopicRihs(typeName),
         qosReliability: qos.reliability ?? 1,
         qosDepth: qos.depth ?? DEFAULT_QOS_DEPTH,
       } satisfies MainToWorker);

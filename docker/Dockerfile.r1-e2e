@@ -71,6 +71,17 @@ RUN if [ "$BUILD_CUSTOM_INTERFACES" = 1 ]; then \
   && rm -rf /tmp/custom-interfaces; \
   fi
 
+# Install separate stale Jazzy build metadata for the negative browser control.
+RUN if [ "$BUILD_CUSTOM_INTERFACES" = 1 ] && [ "$ROS_DISTRO" = jazzy ]; then \
+  . "/opt/ros/$ROS_DISTRO/setup.sh" \
+  && cp -r examples/custom-interfaces/rclweb_external_fixture /tmp/stale-interfaces \
+  && sed -i 's/^int32 count$/float32 count/' /tmp/stale-interfaces/msg/Reading.msg \
+  && cmake -S /tmp/stale-interfaces -B /tmp/stale-interfaces-build \
+    -DCMAKE_INSTALL_PREFIX=/opt/rclweb-stale-interfaces \
+  && cmake --build /tmp/stale-interfaces-build --target install -j 4 \
+  && rm -rf /tmp/stale-interfaces /tmp/stale-interfaces-build; \
+  fi
+
 COPY docker/r1-e2e-entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]

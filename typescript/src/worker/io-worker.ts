@@ -530,6 +530,7 @@ self.onmessage = async (ev: MessageEvent<MainToWorker>) => {
           channelId: msg.channelId,
           topic: msg.topic,
           typeName: msg.typeName,
+          rihs: msg.rihs,
           qosReliability: msg.qosReliability,
           qosDepth: msg.qosDepth,
         });
@@ -547,6 +548,7 @@ self.onmessage = async (ev: MessageEvent<MainToWorker>) => {
           channelId: msg.channelId,
           topic: msg.topic,
           typeName: msg.typeName,
+          rihs: msg.rihs,
           qosReliability: msg.qosReliability,
           qosDepth: msg.qosDepth,
         });

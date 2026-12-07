@@ -88,13 +88,16 @@ export class Publisher<T> {
     void inner.catch(() => {});
   }
 
+  /** Resolves when the gateway accepts the topic; rejects on open failure. */
+  ready(): Promise<void> { return this.#inner.then(() => {}); }
+
   publish(message: T): void {
     const wire = toWire(this.typeName, message);
-    void this.#inner.then((pub) => pub.publish(wire));
+    void this.#inner.then((pub) => pub.publish(wire), () => {});
   }
 
   destroy(): void {
-    void this.#inner.then((pub) => pub.unadvertise());
+    void this.#inner.then((pub) => pub.unadvertise(), () => {});
   }
 }
 
@@ -114,8 +117,11 @@ export class Subscription<T> {
     void inner.catch(() => {});
   }
 
+  /** Resolves when the gateway accepts the topic; rejects on open failure. */
+  ready(): Promise<void> { return this.#inner.then(() => {}); }
+
   destroy(): void {
-    void this.#inner.then((sub) => sub.unsubscribe());
+    void this.#inner.then((sub) => sub.unsubscribe(), () => {});
   }
 }
 
@@ -434,7 +440,7 @@ export class Node {
           lease.release();
         }
       });
-    });
+    }, () => {});
     const subscription = new Subscription<T>(topic, type.typeName, inner);
     this.#subscriptions.push(subscription as Subscription<unknown>);
     return subscription;

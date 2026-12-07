@@ -196,6 +196,36 @@ pub fn message_type_support(type_name: &str) -> Option<MessageTypeSupport> {
   load_message_ts(&mut cache, &dirs, pkg, kind, name).ok()
 }
 
+/// Resolve the native type hash on the very message handle used for topic
+/// attachment. This shares the process-lifetime cache with create_pub/sub.
+#[cfg(not(rclwebd_humble_bindings))]
+pub(super) fn topic_rihs(type_name: &str) -> Option<String> {
+  if type_name.as_bytes().contains(&0) {
+    return None;
+  }
+  let support = message_type_support(type_name)?;
+  // SAFETY: support points to a nonnull, ABI-matched static handle; the
+  // cached dynamic library outlives the handle and its ROS hash callback.
+  let hash = unsafe { ((*support.handle).get_type_hash_func?)(support.handle).as_ref()? };
+  if hash.version != 1 || hash.value.iter().all(|&byte| byte == 0) {
+    return None;
+  }
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  let mut rihs = String::with_capacity(71);
+  rihs.push_str("RIHS01_");
+  for byte in hash.value {
+    rihs.push(char::from(HEX[usize::from(byte >> 4)]));
+    rihs.push(char::from(HEX[usize::from(byte & 0xf)]));
+  }
+  Some(rihs)
+}
+
+/// Humble's native typesupport ABI does not expose a REP-2011 hash callback.
+#[cfg(rclwebd_humble_bindings)]
+pub(super) fn topic_rihs(_type_name: &str) -> Option<String> {
+  None
+}
+
 /// Resolve a service typesupport plus request/response message handles.
 pub fn service_type_support(type_name: &str) -> Option<ServiceTypeSupport> {
   let (pkg, kind, name) = parse_type_name(type_name)?;

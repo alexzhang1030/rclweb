@@ -15,6 +15,9 @@ fi
 
 if [[ "${1:-}" == custom-interfaces ]]; then
   export RCLWEB_CUSTOM_OVERLAY=/opt/rclweb-custom-interfaces RCLWEB_CUSTOM_BIND=0.0.0.0
+  if [[ "${ROS_DISTRO:-jazzy}" == jazzy ]]; then
+    export RCLWEB_CUSTOM_STALE_OVERLAY=/opt/rclweb-stale-interfaces
+  fi
   exec bash examples/custom-interfaces/run.sh
 fi
 

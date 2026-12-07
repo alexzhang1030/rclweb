@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, writeFile, mkdir } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { expectedTopicRihs, registerGeneratedInterfaces } from "../typescript/src/generated-codecs.ts";
 import {
   PROJECT_PACKAGE_RELS,
   USER_HELP,
@@ -156,6 +157,90 @@ describe("rosidl-dts emit", () => {
     });
     expect(isDirectoryOut("out")).toBe(true);
     expect(isDirectoryOut("out/pkg.d.ts")).toBe(false);
+  });
+
+  test("loads installed Jazzy RIHS, detects same-width drift, and never emits a fallback", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "checked-jazzy-"));
+    try {
+      const dir = path.join(root, "share", "rclweb_external_fixture");
+      const msg = path.join(dir, "msg");
+      const legacyOut = path.join(root, "legacy.ts");
+      const out = path.join(root, "checked.ts");
+      await mkdir(msg, { recursive: true });
+      await writeFile(path.join(dir, "package.xml"), "<package><name>rclweb_external_fixture</name></package>");
+      const nativeSource = "string label\nint32 count\nuint8[<=8] flags\n";
+      const readingSrc = path.join(msg, "Reading.msg");
+      const readingJson = path.join(msg, "Reading.json");
+      const envelope = "rclweb_external_fixture/msg/Envelope";
+      const reading = "rclweb_external_fixture/msg/Reading";
+      const ri = "RIHS01_82fe147d63ac5c82877312482b9609b35df742f94d4ff7e7456728a034104c07";
+      const ei = "RIHS01_cbb0ea85e363dacb9c3a42b5d4e51714d1421e94d937ae9f4986197c9cbeb96e";
+      const field = (name: string, type_id: number, capacity = 0, nested_type_name = "") => ({
+        name, type: { type_id, capacity, string_capacity: 0, nested_type_name }, default_value: "",
+      });
+      const readingRow = {
+        type_name: reading, fields: [field("label", 17), field("count", 6), field("flags", 99, 8)],
+      };
+      const metadata = (description: object, referenced_type_descriptions: object[], hashes: Record<string, string>) =>
+        JSON.stringify({
+          type_description_msg: { type_description: description, referenced_type_descriptions },
+          type_hashes: Object.entries(hashes).map(([type_name, hash_string]) => ({ type_name, hash_string })),
+        });
+      await writeFile(readingSrc, nativeSource);
+      await writeFile(path.join(msg, "Envelope.msg"), "Reading reading\nfloat64[2] vector\n");
+      await writeFile(path.join(msg, "Envelope.json"), metadata({
+        type_name: envelope, fields: [field("reading", 1, 0, reading), field("vector", 59, 2)],
+      }, [readingRow], { [envelope]: ei, [reading]: ri }));
+      const args = ["gen", "--checked-jazzy", "--package", dir, "--out", out];
+      expect(await runUserCli(args, root)).toBe(1);
+      expect(await Bun.file(out).exists()).toBe(false);
+
+      await writeFile(readingJson, metadata(readingRow, [], { [reading]: ri }));
+      await writeFile(path.join(msg, "Reading.idl"), "// rosidl-generated peer of Reading.msg");
+      expect(await runUserCli(args, root)).toBe(0);
+      const checked = await readFile(out, "utf8");
+      expect(checked).toContain(`topicRihs: {${JSON.stringify(envelope)}:${JSON.stringify(ei)},${JSON.stringify(reading)}:${JSON.stringify(ri)}}`);
+
+      await writeFile(readingSrc, nativeSource.replace("int32 count", "float32 count"));
+      expect(await runUserCli(args, root)).toBe(1);
+      expect(await readFile(out, "utf8")).toBe(checked);
+
+      await writeFile(readingSrc, nativeSource);
+      await writeFile(readingJson, metadata(readingRow, [], { [reading]: `RIHS01_${"b".repeat(64)}` }));
+      expect(await runUserCli(args, root)).toBe(1);
+
+      await writeFile(path.join(msg, "Other.idl"), "// standalone OMG IDL is not supported");
+      expect(await runUserCli(args, root)).toBe(1);
+      expect(await runUserCli(["gen", "--package", dir, "--out", legacyOut], root)).toBe(1);
+      expect(parseCli(["gen", "--checked-jazzy", "--package", dir, "--out", "checked.d.ts"]).ok).toBe(false);
+      expect(parseCli(["gen", "--checked-jazzy", "--root", dir, "--out", out]).ok).toBe(false);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("registers complete checked catalogs without a mutable fallback", () => {
+    const a = "checked_catalog_fixture/msg/A";
+    const b = "checked_catalog_fixture/msg/B";
+    const hash = `RIHS01_${"2".repeat(64)}`;
+    const topics = new Set([a, b]);
+    const layouts = { [a]: [], [b]: [] };
+    const common = { topics, layouts, operations: {}, create: () => undefined };
+    expect(() => registerGeneratedInterfaces({ ...common, topicRihs: { [a]: hash } }))
+      .toThrow("requires an installed RIHS for every topic");
+    expect(expectedTopicRihs(a)).toBeUndefined();
+    expect(() => registerGeneratedInterfaces({
+      ...common, topicRihs: { [a]: hash, [b]: `RIHS01_${"a".repeat(64)}` },
+    })).toThrow("invalid or conflicting installed Jazzy topic identity");
+    expect(expectedTopicRihs(a)).toBeUndefined();
+    const topicRihs = { [a]: hash, [b]: hash };
+    const catalog = { ...common, topicRihs };
+    registerGeneratedInterfaces(catalog);
+    expect(expectedTopicRihs(a)).toBe(hash);
+    topicRihs[a] = `RIHS01_${"3".repeat(64)}`;
+    expect(expectedTopicRihs(a)).toBe(hash);
+    expect(() => registerGeneratedInterfaces(catalog)).toThrow("conflicting installed Jazzy topic identity");
+    expect(expectedTopicRihs("std_msgs/msg/String")).toBeUndefined();
   });
 
   test("emits srv and action section classes", () => {

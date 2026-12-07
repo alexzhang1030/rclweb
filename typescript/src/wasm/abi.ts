@@ -32,6 +32,7 @@ export const CMD_SEND_ACTION_RESULT = 15;
 export const CMD_SEND_ACTION_STATUS = 16;
 export const CMD_SEND_POINT_CLOUD2 = 17;
 export const CMD_SEND_GENERATED = 18;
+export const CMD_OPEN_CHECKED_TOPIC = 19;
 
 export const APP_BOOTSTRAP_COMPLETE = 1;
 export const APP_SESSION_READY = 2;
@@ -74,6 +75,7 @@ export type HostCommand =
       qosReliability: number;
       qosDepth: number;
       domainId: number;
+      rihs?: string;
     }
   | {
       type: "publish";
@@ -84,6 +86,7 @@ export type HostCommand =
       qosReliability: number;
       qosDepth: number;
       domainId: number;
+      rihs?: string;
     }
   | { type: "sendSample"; channelId: number; stringData: string }
   | {
@@ -378,6 +381,7 @@ type PreparedCommand = {
   scheme?: Uint8Array;
   token?: Uint8Array;
   topic?: Uint8Array;
+  rihs?: Uint8Array;
   typeName?: Uint8Array;
   stringData?: Uint8Array;
   name?: Uint8Array;
@@ -399,6 +403,7 @@ function prepareCommand(command: HostCommand): PreparedCommand {
       return {
         cmd: command,
         topic: te.encode(command.topic),
+        rihs: command.rihs === undefined ? undefined : te.encode(command.rihs),
         typeName: te.encode(command.typeName),
       };
     case "sendSample":
@@ -448,7 +453,8 @@ function commandEncodedSize(prepared: PreparedCommand): number {
       return 4 + 16 + 2 + prepared.scheme!.length + 2 + prepared.token!.length;
     case "subscribe":
     case "publish":
-      return 4 + 16 + 4 + 4 + 2 + prepared.topic!.length + 2 + prepared.typeName!.length;
+      return 4 + 16 + 4 + 4 + 2 + prepared.topic!.length + 2 + prepared.typeName!.length
+        + (prepared.rihs === undefined ? 0 : 3 + prepared.rihs.length);
     case "sendSample":
       return 4 + 4 + 4 + prepared.stringData!.length;
     case "sendPointCloud2": {
@@ -534,7 +540,8 @@ function writeCommand(out: Uint8Array, offset: number, prepared: PreparedCommand
     }
     case "subscribe":
     case "publish": {
-      out[offset++] = command.type === "subscribe" ? CMD_SUBSCRIBE : CMD_PUBLISH;
+      out[offset++] = prepared.rihs !== undefined ? CMD_OPEN_CHECKED_TOPIC
+        : command.type === "subscribe" ? CMD_SUBSCRIBE : CMD_PUBLISH;
       out[offset++] = 0;
       out[offset++] = 0;
       out[offset++] = 0;
@@ -550,7 +557,14 @@ function writeCommand(out: Uint8Array, offset: number, prepared: PreparedCommand
       offset += prepared.topic!.length;
       offset = writeU16Into(out, offset, prepared.typeName!.length);
       out.set(prepared.typeName!, offset);
-      return offset + prepared.typeName!.length;
+      offset += prepared.typeName!.length;
+      if (prepared.rihs !== undefined) {
+        out[offset++] = command.type === "publish" ? 1 : 0;
+        offset = writeU16Into(out, offset, prepared.rihs.length);
+        out.set(prepared.rihs, offset);
+        offset += prepared.rihs.length;
+      }
+      return offset;
     }
     case "sendSample": {
       out[offset++] = CMD_SEND_SAMPLE;

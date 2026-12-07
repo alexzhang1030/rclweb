@@ -12,6 +12,24 @@ use rclwebd::ros::{LINKED_TYPES, RclBackend, typesupport};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+#[tokio::test]
+async fn checked_topic_rihs_uses_installed_native_typesupport() {
+  let backend = RclBackend::spawn(46).expect("rcl init on domain 46");
+  let string_rihs = "RIHS01_df668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a18";
+  let row = rclwebd::support_row_from_env().expect("supported ROS row");
+  if row.ros_distro == "jazzy" {
+    backend.verify_topic_rihs("std_msgs/msg/String", string_rihs).await.expect("native RIHS");
+    let substituted =
+      backend.verify_topic_rihs("std_msgs/msg/Float32", string_rihs).await.unwrap_err();
+    assert_eq!(substituted.code, 10);
+    assert_eq!(substituted.message, "schema_mismatch: installed ROS topic RIHS differs");
+  }
+  let missing =
+    backend.verify_topic_rihs("nonexistent_msgs/msg/Reading", string_rihs).await.unwrap_err();
+  assert_eq!(missing.code, 10);
+  assert_eq!(missing.message, "schema_unavailable: installed ROS topic RIHS is unavailable");
+}
+
 fn cdr_string_message(text: &str) -> Vec<u8> {
   let mut writer = CdrWriter::new_default(CdrEndian::Little).expect("writer");
   writer.write_string(text, None).expect("write string");

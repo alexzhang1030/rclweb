@@ -92,8 +92,39 @@ pub fn open_topic(
   domain_id: u8,
   support_row_id: &str,
 ) -> CborValue<'static> {
+  open_topic_with_rihs(
+    correlation,
+    channel_id,
+    operation_kind,
+    topic,
+    type_name,
+    qos_reliability,
+    qos_depth,
+    domain_id,
+    support_row_id,
+    None,
+  )
+}
+
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_topic_with_rihs(
+  correlation: &[u8; 16],
+  channel_id: u32,
+  operation_kind: u64,
+  topic: &str,
+  type_name: &str,
+  qos_reliability: u64,
+  qos_depth: u32,
+  domain_id: u8,
+  support_row_id: &str,
+  rihs: Option<&str>,
+) -> CborValue<'static> {
   let depth = u64::from(qos_depth.max(1));
-  let (scheme, value) = resolve_open_schema_identity(type_name, support_row_id);
+  let (scheme, value) = rihs.map_or_else(
+    || resolve_open_schema_identity(type_name, support_row_id),
+    |value| (SCHEME_REP2011_RIHS.to_owned(), value.to_owned()),
+  );
   CborValue::Map(vec![
     (1, CborValue::Unsigned(8)),
     (2, bytes_val(correlation)),

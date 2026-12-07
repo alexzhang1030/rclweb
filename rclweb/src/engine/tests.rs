@@ -818,3 +818,32 @@ fn h_ft_session_ready_subscribe_emits_humble_open_channel() {
   };
   assert_eq!(scheme, SCHEME_RCLWEB_SCHEMA_V1);
 }
+
+#[test]
+fn checked_topics_never_open_against_legacy_gateway() {
+  let mut engine = ClientEngine::new();
+  through_ready(&mut engine); // server omitted checked-topic extension capability
+  for publish in [false, true] {
+    let result = engine.poll(vec![HostEvent::Command(AppCommand::OpenCheckedTopic {
+      correlation: corr(0xa3),
+      channel_id: 3,
+      topic: "/bench_sensor".to_owned(),
+      type_name: "probe/msg/Reading".to_owned(),
+      qos_reliability: 1,
+      qos_depth: 10,
+      domain_id: 0,
+      publish,
+      rihs: format!("RIHS01_{}", "b".repeat(64)),
+    })]);
+    assert!(result.outbound.is_empty(), "checked OpenChannel must not be sent");
+    assert!(result.events.iter().any(|event| match event {
+      AppEvent::SubscribeFailed { channel_id: 3, code: 10, message } if !publish => {
+        message.contains("gateway does not support checked Jazzy topics")
+      }
+      AppEvent::PublishFailed { channel_id: 3, code: 10, message } if publish => {
+        message.contains("gateway does not support checked Jazzy topics")
+      }
+      _ => false,
+    }));
+  }
+}

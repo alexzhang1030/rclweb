@@ -5,8 +5,10 @@ import path from "node:path";
 
 const url = new URL(process.argv[2] ?? "http://127.0.0.1:4173/");
 const customInterfaces = process.argv[3] === "--custom-interfaces";
-const expectedValue = customInterfaces ? "topic-service-action-cancel" : "jazzy-monitor-ready";
-const minSamples = customInterfaces ? 4 : 2;
+const expectSchemaRejection = process.argv[4] === "--expect-schema-rejection";
+const expectedValue = expectSchemaRejection ? "schema-check-rejected"
+  : customInterfaces ? "topic-service-action-cancel" : "jazzy-monitor-ready";
+const minSamples = expectSchemaRejection ? 0 : customInterfaces ? 4 : 2;
 if (!["127.0.0.1", "localhost"].includes(url.hostname)) {
   throw new Error("status-monitor smoke only accepts a loopback URL");
 }
@@ -156,6 +158,7 @@ try {
   }, `browser did not produce ${expectedValue}`).catch((error) => {
     throw new Error(error.message + "; last page state: " + JSON.stringify(last) + "; browser: " + JSON.stringify(diagnostics.slice(-12)));
   });
+  if (expectSchemaRejection && state.count !== 0) throw new Error("stale schema delivered a sample");
   console.log("status-monitor: actual browser rendered " + state.count + " samples: " + state.value);
 } finally {
   socket?.close();

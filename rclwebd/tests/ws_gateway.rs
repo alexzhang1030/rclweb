@@ -209,6 +209,53 @@ async fn publish_channel_forwards_serialized_payloads() {
 }
 
 #[tokio::test]
+async fn checked_jazzy_topics_fail_before_attaching_without_native_proof() {
+  let (addr, backend) = start_gateway().await;
+  let mut client = TestClient::connect(&addr).await;
+  ready_session(&mut client).await;
+  let type_name = "std_msgs/msg/String";
+  let expected = "RIHS01_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+  for (channel, operation) in [(3, 0), (4, 1)] {
+    client
+      .send_control(&TestClient::open_topic_msg_on_row(
+        &corr(channel as u8),
+        channel,
+        operation,
+        "/checked",
+        type_name,
+        1,
+        0,
+        "J-FT",
+        rclweb::SCHEME_REP2011_RIHS,
+        expected,
+      ))
+      .await;
+    let (bytes, effects) = client.recv_ingested().await.expect("channel ready failure");
+    assert_eq!(effects.channel_failed, Some(channel));
+    let (kind, fields) = control_fields(&bytes);
+    assert_eq!(kind, 9);
+    assert_eq!(uint(&fields, 33), 3, "result error");
+    let CborValue::Map(body) = fields.get(&15).expect("error body") else {
+      panic!("expected error body map");
+    };
+    let body: BTreeMap<u64, CborValue<'_>> = body.iter().cloned().collect();
+    assert_eq!(uint(&body, 48), 10);
+    assert_eq!(text(&body, 51), "schema_unavailable: installed ROS topic RIHS is unavailable");
+    assert!(backend.created.lock().unwrap().is_empty());
+  }
+
+  client
+    .send_control(&TestClient::open_topic_msg(&corr(5), 5, 0, "/unchecked", type_name, 1))
+    .await;
+  let (bytes, _) = expect_channel_ready_then_optional_delta(&mut client).await;
+  let (kind, fields) = control_fields(&bytes);
+  assert_eq!(kind, 9);
+  assert_eq!(uint(&fields, 33), 0, "legacy demo still opens");
+  assert_eq!(backend.created.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn unknown_type_fails_channel_and_data_on_it_errors() {
   let (addr, _backend) = start_gateway().await;
   let mut client = TestClient::connect(&addr).await;
