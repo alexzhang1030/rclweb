@@ -14,6 +14,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
+mod compare;
+pub use compare::ShadowDeliveryStats;
+
 const PREFIX: &str = "/rclweb_shadow";
 pub(super) const MAX_SAMPLE: usize = 64 * 1024;
 const QUEUE_DEPTH: usize = 4;
@@ -36,14 +39,15 @@ pub struct ShadowTopicSpec<'a> {
   pub expected_rihs: &'a str,
 }
 
-/// One native subscription and one native publication, owned by two embedded
-/// runtimes. Stop explicitly and await [Self::detach] before reattaching; when
+/// One output branch, which may share a native subscription with another
+/// branch. Stop explicitly and await [Self::detach] before reattaching; when
 /// dropped, cleanup is asynchronous. Either runtime's shutdown also stops it.
 #[must_use = "dropping the handle stops forwarding"]
 pub struct ShadowTopic {
   target: String,
   close: watch::Sender<bool>,
   task: Option<JoinHandle<Result<(), BackendError>>>,
+  comparison: Option<Arc<compare::DeliveryCounters>>,
 }
 
 impl ShadowTopic {
@@ -51,7 +55,14 @@ impl ShadowTopic {
     &self.target
   }
 
-  /// Wait for both native entities to be destroyed. DDS samples already in
+  /// Coverage of this branch in a comparison, not acknowledgment by ROS readers.
+  /// A stopped or lossy branch must not be treated as a complete comparison.
+  pub fn comparison_stats(&self) -> Option<ShadowDeliveryStats> {
+    self.comparison.as_ref().map(|value| value.snapshot())
+  }
+
+  /// Wait for this branch's destination publication to be destroyed. A shared
+  /// source subscription remains until both comparison branches stop. Samples already in
   /// flight or in a receiving reader's queue can still be observed.
   pub async fn detach(mut self) -> Result<(), BackendError> {
     self.close.send_replace(true);
@@ -104,17 +115,8 @@ impl EmbeddedRosRuntime {
     {
       return Err(invalid("only the native Jazzy/Fast DDS support row is supported"));
     }
-    let target = target_topic(spec.source_topic)?;
-    let type_segments: Vec<_> = spec.type_name.split('/').collect();
-    if spec.type_name.len() > 160
-      || type_segments.len() != 3
-      || type_segments[1] != "msg"
-      || !segment(type_segments[0])
-      || !segment(type_segments[2])
-      || !valid_rihs(spec.expected_rihs)
-    {
-      return Err(invalid("an exact ROS message type and nonzero lowercase RIHS01 are required"));
-    }
+    let (source_spec, target_spec) = checked_specs(&spec)?;
+    let target = target_spec.topic.clone();
     let source = Side::from_runtime(self);
     let shadow = Side::from_runtime(shadow);
     let _source_slot = source
@@ -132,13 +134,6 @@ impl EmbeddedRosRuntime {
 
     let (close, stop) = watch::channel(false);
     let (ready, result) = oneshot::channel();
-    let source_spec = ChannelSpec {
-      channel_id: 1,
-      topic: spec.source_topic.to_owned(),
-      type_name: spec.type_name.to_owned(),
-      qos: SOURCE_QOS,
-    };
-    let target_spec = ChannelSpec { topic: target.clone(), qos: TARGET_QOS, ..source_spec.clone() };
     let rihs = spec.expected_rihs.to_owned();
     let task = tokio::spawn(async move {
       // Hold admission until both entity destructions and backend Arc drops
@@ -234,7 +229,7 @@ impl EmbeddedRosRuntime {
         outcome
       }
     });
-    let handle = ShadowTopic { target, close, task: Some(task) };
+    let handle = ShadowTopic { target, close, task: Some(task), comparison: None };
     match result.await {
       Ok(Ok(())) => Ok(handle),
       Ok(Err(error)) => {
@@ -248,6 +243,28 @@ impl EmbeddedRosRuntime {
       }
     }
   }
+}
+
+fn checked_specs(spec: &ShadowTopicSpec<'_>) -> Result<(ChannelSpec, ChannelSpec), BackendError> {
+  let target = target_topic(spec.source_topic)?;
+  let type_segments: Vec<_> = spec.type_name.split('/').collect();
+  if spec.type_name.len() > 160
+    || type_segments.len() != 3
+    || type_segments[1] != "msg"
+    || !segment(type_segments[0])
+    || !segment(type_segments[2])
+    || !valid_rihs(spec.expected_rihs)
+  {
+    return Err(invalid("an exact ROS message type and nonzero lowercase RIHS01 are required"));
+  }
+  let source_spec = ChannelSpec {
+    channel_id: 1,
+    topic: spec.source_topic.to_owned(),
+    type_name: spec.type_name.to_owned(),
+    qos: SOURCE_QOS,
+  };
+  let target_spec = ChannelSpec { topic: target, qos: TARGET_QOS, ..source_spec.clone() };
+  Ok((source_spec, target_spec))
 }
 
 fn segment(s: &str) -> bool {
