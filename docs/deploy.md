@@ -211,6 +211,38 @@ fed back into the source. [The native fixture](../examples/shadow-comparison/)
 runs two independent consumers with deliberately different results and checks
 that one continues to produce fresh results after the other detaches.
 
+### Report paired results without hiding gaps
+
+Use `rclwebd::shadow_report::ShadowReportWindow` to report results from the
+two downstream readers. Start a bounded window from actual observed input
+sequence IDs, then record each consumer's structured JSON output by that
+same sequence. Finish when both captures close or the operator's deadline
+expires:
+
+```rust
+use rclwebd::shadow_report::{CaptureEnd, ShadowCapture, ShadowReportWindow, ShadowSide};
+
+let mut window = ShadowReportWindow::new(observed_input_sequences)?;
+window.record(ShadowSide::A, sequence, &baseline_output)?;
+window.record(ShadowSide::B, sequence, &candidate_output)?;
+let report = window.finish(
+    ShadowCapture { end: CaptureEnd::Complete, queue_drops: baseline_drops },
+    ShadowCapture { end: CaptureEnd::Timeout, queue_drops: candidate_drops },
+);
+let json = serde_json::to_string_pretty(&report)?;
+```
+
+The versioned JSON sorts rows numerically by input sequence and encodes IDs as
+decimal strings so JavaScript does not round large IDs. It keeps the actual
+outputs and labels each pair `different`, `unchanged`, or `not_compared`.
+Missing, timed-out, truncated, and conflicting outputs stay separate; a
+captured JSON `null` is still an actual result. An equal pair is not an
+automatic pass, and a gateway drop count cannot identify which sequence was
+lost. Reports are limited to 128 observed input sequences and 4 KiB compact
+JSON per output; conflicting duplicates or oversized/deep outputs cannot be
+counted as matches. The report is local, read-only, and independent of the
+transport or ROS feature. It does not query or control either processor.
+
 ### Run the external native host smoke
 
 From a matching sourced ROS environment, build and run the same public
