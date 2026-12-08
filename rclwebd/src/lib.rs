@@ -25,6 +25,7 @@ pub mod qos;
 mod resume;
 #[cfg(feature = "ros")]
 pub mod ros;
+pub mod shadow_report;
 pub mod telemetry;
 pub mod ws;
 pub mod wt;

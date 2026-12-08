@@ -54,6 +54,10 @@ def main():
 
         def process(message):
             phase, sequence, raw = message.data.split(":")
+            if args.role == "processor-b" and phase == "b-omitted":
+                # Fixture-only omitted output, not a transport failure.
+                print(f"omitted {sequence}", flush=True)
+                return
             value = int(raw)
             result = value + 1 if args.role == "processor-a" else value * 2
             output.publish(String(data=f"{phase}:{sequence}:{result}"))

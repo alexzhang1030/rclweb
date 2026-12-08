@@ -3,7 +3,9 @@
 use rclwebd::{
   GatewayConfig, SUPPORT_ROW_J_FT,
   ros::{EmbeddedRosRuntime, ShadowTopicSpec},
+  shadow_report::{CaptureEnd, ShadowCapture, ShadowReportWindow, ShadowSide},
 };
+use serde_json::json;
 use std::{
   collections::BTreeMap,
   error::Error,
@@ -153,6 +155,116 @@ impl Fixture {
     Ok(())
   }
 
+  fn verify_paired_report(&self, phase: &str) -> Result<()> {
+    let source = self.samples("source", "source", phase);
+    let a = self.samples("observer-a", "result", phase);
+    let b = self.samples("observer-b", "result", phase);
+    let pairs: Vec<_> = source
+      .keys()
+      .filter_map(|sequence| Some((*sequence, *a.get(sequence)?, *b.get(sequence)?)))
+      .take(3)
+      .collect();
+    assert_eq!(pairs.len(), 3);
+    let sequences: Vec<_> = pairs.iter().map(|(sequence, _, _)| *sequence).collect();
+    let mut window = ShadowReportWindow::new(sequences.iter().copied())?;
+    for (sequence, a, b) in &pairs {
+      window.record(ShadowSide::A, *sequence, &json!(a))?;
+      window.record(ShadowSide::B, *sequence, &json!(b))?;
+    }
+    let report = serde_json::to_value(window.finish(
+      ShadowCapture { end: CaptureEnd::Complete, queue_drops: 0 },
+      ShadowCapture { end: CaptureEnd::Complete, queue_drops: 0 },
+    ))?;
+    let rows = report["rows"].as_array().expect("paired report rows");
+    assert_eq!(rows.len(), pairs.len());
+    for (row, (sequence, a, b)) in rows.iter().zip(pairs) {
+      assert_eq!(row["sequence"], json!(sequence.to_string()));
+      assert_eq!(row["outcome"], "different");
+      assert_eq!(row["a"]["state"], "output");
+      assert_eq!(row["b"]["state"], "output");
+      assert_eq!(row["a"]["value"], a);
+      assert_eq!(row["b"]["value"], b);
+    }
+    Ok(())
+  }
+
+  fn verify_one_sided_report(&self, phase: &str, observed_side: ShadowSide) -> Result<()> {
+    let source = self.samples("source", "source", phase);
+    let a = self.samples("observer-a", "result", phase);
+    let b = self.samples("observer-b", "result", phase);
+    let (seen, missing, seen_key, missing_key) = match observed_side {
+      ShadowSide::A => (&a, &b, "a", "b"),
+      ShadowSide::B => (&b, &a, "b", "a"),
+    };
+    assert!(missing.is_empty(), "{missing_key} unexpectedly emitted in {phase}");
+    let omissions = self.output("processor-b");
+    let observed: Vec<_> = source
+      .keys()
+      .filter(|sequence| {
+        phase != "b-omitted" || omissions.lines().any(|line| line == format!("omitted {sequence}"))
+      })
+      .filter_map(|sequence| Some((*sequence, *seen.get(sequence)?)))
+      .take(2)
+      .collect();
+    assert_eq!(observed.len(), 2);
+    let mut window = ShadowReportWindow::new(observed.iter().map(|(sequence, _)| *sequence))?;
+    for (sequence, value) in &observed {
+      window.record(observed_side, *sequence, &json!(value))?;
+    }
+    let complete = ShadowCapture { end: CaptureEnd::Complete, queue_drops: 0 };
+    let timed_out = ShadowCapture { end: CaptureEnd::Timeout, queue_drops: 0 };
+    let (capture_a, capture_b) = match observed_side {
+      ShadowSide::A => (complete, timed_out),
+      ShadowSide::B => (timed_out, complete),
+    };
+    let report = serde_json::to_value(window.finish(capture_a, capture_b))?;
+    let rows = report["rows"].as_array().expect("one-sided report rows");
+    assert_eq!(rows.len(), observed.len());
+    for (row, (sequence, value)) in rows.iter().zip(observed) {
+      assert_eq!(row["sequence"], json!(sequence.to_string()));
+      assert_eq!(row["outcome"], "not_compared");
+      assert_eq!(row[missing_key]["state"], "timed_out");
+      assert!(row[missing_key].get("value").is_none(), "missing side rendered a value: {row}");
+      assert_eq!(row[seen_key]["state"], "output");
+      assert_eq!(row[seen_key]["value"], value);
+      if phase == "b-omitted" {
+        assert!(
+          self.output("processor-b").lines().any(|line| line == format!("omitted {sequence}")),
+          "B has not confirmed receipt of source sequence {sequence}"
+        );
+      }
+    }
+    Ok(())
+  }
+
+  async fn wait_for_b_omissions(&self) -> Result<()> {
+    let phase = "b-omitted";
+    self.phase(phase)?;
+    timeout(Duration::from_secs(10), async {
+      loop {
+        let a = self.samples("observer-a", "result", phase);
+        let source = self.samples("source", "source", phase);
+        let omitted = self.output("processor-b");
+        let n = a
+          .iter()
+          .filter(|(sequence, value)| {
+            source.get(*sequence).is_some_and(|input| **value == input + 1)
+              && omitted.lines().any(|line| line == format!("omitted {sequence}"))
+          })
+          .count();
+        if n >= 5 {
+          break;
+        }
+        sleep(Duration::from_millis(25)).await;
+      }
+    })
+    .await
+    .map_err(|_| io::Error::other("native A outputs and B-confirmed omissions did not converge"))?;
+    // Keep the phase until both independently observed DDS streams have settled.
+    sleep(Duration::from_millis(200)).await;
+    Ok(())
+  }
+
   fn assert_isolated(&self) {
     for role in ["source", "observer-a", "observer-b"] {
       let output = self.output(role);
@@ -241,13 +353,17 @@ async fn compare_two_native_shadow_processors_on_one_live_source() -> Result<()>
   assert_eq!(route_b.target_topic(), SHADOW_SENSOR);
   fixture.phase("both")?;
   fixture.compare("both").await?;
+  fixture.verify_paired_report("both")?;
   for route in [&route_a, &route_b] {
     let stats = route.comparison_stats().expect("comparison counters");
     assert!(stats.active && stats.published >= 3, "{stats:?}");
   }
 
+  fixture.wait_for_b_omissions().await?;
+  fixture.verify_one_sided_report("b-omitted", ShadowSide::A)?;
   route_a.detach().await?;
   fixture.verify_only_b("a-detached").await?;
+  fixture.verify_one_sided_report("a-detached", ShadowSide::B)?;
   timeout(Duration::from_secs(10), b.shutdown()).await??;
   fixture.phase("b-closed")?;
   fixture.wait_for("source", "source b-closed:").await?;
